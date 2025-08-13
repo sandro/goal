@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -141,7 +142,7 @@ func insertHits() {
 
 	err := bulk.Done()
 	if err != nil {
-		fmt.Println("INSERT ERR", err)
+		log.Println("INSERT ERR", err)
 	}
 }
 
@@ -199,7 +200,7 @@ func updateHits() {
 	}
 	err := bulk.Done()
 	if err != nil {
-		fmt.Println("UPDATE  ERR", err)
+		log.Println("UPDATE  ERR", err)
 	}
 }
 
@@ -282,13 +283,14 @@ func SqxSelect(dest interface{}, sql string, args ...interface{}) error {
 }
 
 func summarizeJob() {
-	now := time.Now()
+	now := time.Now().UTC()
 	tomorrow := now.AddDate(0, 0, 1).Truncate(dayDuration)
+	SummarizeTables(tomorrow.Add(-dayDuration))
 	timer := time.NewTicker(tomorrow.Sub(now))
 	for {
 		select {
 		case today := <-timer.C:
-			SummarizeTables(today)
+			SummarizeTables(today.Add(-dayDuration).Truncate(dayDuration))
 		case <-ctx.Done():
 			return
 		}
@@ -296,13 +298,16 @@ func summarizeJob() {
 }
 
 func SummarizeTables(date time.Time) {
-	pool.Exec(`
+	err := pool.Exec(`
 		INSERT INTO hits_summary (path, query, title, response_time, time_on_page, is_bot, num, date)
 		SELECT path, query, title, cast(avg(response_time) as int), cast(avg(time_on_page) as int), is_bot, count(*) c, unixepoch(date(created_at/1000, 'unixepoch')) the_date
 		FROM hits
 		WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ?
 		GROUP BY path, query, title, is_bot, the_date
 `, date.Unix())
+	if err != nil {
+		log.Println("Could not insert hits_summary", err)
+	}
 
 	minCount := 10
 	cols := []string{"referer", "browser", "os"}
@@ -312,10 +317,14 @@ func SummarizeTables(date time.Time) {
 			SELECT '%s', %s, count(*) c, unixepoch(date(created_at/1000, 'unixepoch')) the_date
 			FROM hits
 			WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ?
+			AND %s != ''
 			GROUP BY %s
 			HAVING c > %d
-	`, col, col, col, minCount)
-		pool.Exec(sql, date.Unix())
+	`, col, col, col, col, minCount)
+		err = pool.Exec(sql, date.Unix())
+		if err != nil {
+			log.Println("Could not insert named_counts", col, err)
+		}
 	}
 	sql := fmt.Sprintf(`
 		INSERT INTO named_counts (type, name, num, date)
@@ -326,5 +335,8 @@ func SummarizeTables(date time.Time) {
 		GROUP BY wh
 		HAVING c > %d
 `, minCount)
-	pool.Exec(sql, date.Unix())
+	err = pool.Exec(sql, date.Unix())
+	if err != nil {
+		log.Println("Could not insert named_counts", "WxH", err)
+	}
 }
