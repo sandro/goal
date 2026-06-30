@@ -20,6 +20,11 @@
     return false
   }
 
+  function randomString(n) {
+    var s = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    return Array(n).join().split(',').map(() => s.charAt(Math.floor(Math.random() * s.length))).join('');
+}
+
   function onLoad(callback) {
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") {
