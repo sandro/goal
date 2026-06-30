@@ -1,0 +1,139 @@
+package goal
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"time"
+)
+
+// ServerConfig configures a self-hosted goal Server.
+type ServerConfig struct {
+	// Addr is the listen address (e.g. ":8080"). Required.
+	Addr string
+	// DBPath is the SQLite database path. Defaults to "goal.sqlite3".
+	DBPath string
+	// Secure sets the Secure flag on cookies. Set to true when serving
+	// behind HTTPS. Default false (dev/self-host without TLS).
+	Secure bool
+	// HitBufferSize is the channel buffer for the middleware-recorded hits.
+	// Default 10000. Hits are dropped (with a log) if the buffer fills.
+	HitBufferSize int
+	// PersistInterval is how often the background flusher writes buffered
+	// hits to the store. Default 2s.
+	PersistInterval time.Duration
+}
+
+// DefaultServerConfig returns sensible defaults for a self-hosted server.
+func DefaultServerConfig() ServerConfig {
+	return ServerConfig{
+		Addr:           ":8080",
+		DBPath:         "goal.sqlite3",
+		Secure:         false,
+		HitBufferSize:  10000,
+		PersistInterval: 2 * time.Second,
+	}
+}
+
+// Server is a self-hosted goal analytics server. It runs the collector
+// (beacon endpoint + background flusher + daily summarizer) and serves the
+// dashboard UI from a single HTTP mux.
+type Server struct {
+	cfg    ServerConfig
+	store  Store
+	httpd  *http.Server
+	sites  *siteRegistry
+	stopCh chan struct{}
+}
+
+// NewServer creates a Server from the given config. It does not start
+// anything — call Start to boot.
+func NewServer(cfg ServerConfig) *Server {
+	if cfg.Addr == "" {
+		cfg.Addr = ":8080"
+	}
+	if cfg.DBPath == "" {
+		cfg.DBPath = "goal.sqlite3"
+	}
+	if cfg.HitBufferSize == 0 {
+		cfg.HitBufferSize = 10000
+	}
+	if cfg.PersistInterval == 0 {
+		cfg.PersistInterval = 2 * time.Second
+	}
+
+	store := NewSQLiteStore(cfg.DBPath, 5)
+	sites := newSiteRegistry() // empty: self-host accepts all beacons
+
+	return &Server{
+		cfg:    cfg,
+		store:  store,
+		sites:  sites,
+		stopCh: make(chan struct{}),
+	}
+}
+
+// Start boots the collector (Start + migrate + background flusher/summarizer)
+// and the HTTP server. It returns immediately; the HTTP server runs in a
+// goroutine. Call Stop for a graceful shutdown.
+func (s *Server) Start() error {
+	// Boot the collector package-level state (migrations, queues, poller,
+	// summarizer). This shares the global pool with the store.
+	Start(Configuration{
+		HitBufferSize:   s.cfg.HitBufferSize,
+		PersistInterval: s.cfg.PersistInterval,
+		DBPath:          s.cfg.DBPath,
+		GoalIDKey:       "hitID",
+	})
+
+	// Build the collector mux (beacon + stats API + goal.js) wired to our
+	// store, and the dashboard mux, then compose them.
+	collector := NewCollectorMux(CollectorConfig{
+		Store:  s.store,
+		Sites:  s.sites,
+		Secure: s.cfg.Secure,
+	})
+	dashboard := DashboardMux()
+	mux := ComposeMux(collector, dashboard)
+
+	s.httpd = &http.Server{
+		Addr:              s.cfg.Addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	ln := log.New(log.Writer(), "goal: ", log.LstdFlags)
+	go func() {
+		ln.Printf("listening on %s (dashboard at http://localhost%s/dashboard)", s.cfg.Addr, s.cfg.Addr)
+		if err := s.httpd.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			ln.Println("HTTP server error:", err)
+		}
+		close(s.stopCh)
+	}()
+
+	return nil
+}
+
+// Stop gracefully shuts down the HTTP server and the collector. It gives
+// in-flight requests up to 10s to finish, then cancels the collector
+// (which flushes any buffered hits).
+func (s *Server) Stop() {
+	if s.httpd == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.httpd.Shutdown(ctx); err != nil {
+		log.Println("goal: HTTP shutdown error:", err)
+	}
+	Stop() // collector: cancel ctx → poll flushes, summarizer exits
+	if err := s.store.Close(); err != nil {
+		log.Println("goal: store close error:", err)
+	}
+}
+
+// ServeURL returns the URL the server is listening on, for convenience.
+func (s *Server) ServeURL() string {
+	return fmt.Sprintf("http://localhost%s", s.cfg.Addr)
+}

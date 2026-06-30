@@ -119,7 +119,7 @@ func (rl *rateLimiter) allow(ip string) bool {
 // Routes:
 //
 //	POST /api/hit   — collector beacon (from goal.js)
-//	GET  /api/stats — dashboard stats JSON (placeholder; auth TBD)
+//	GET  /api/stats — dashboard stats JSON
 //	GET  /goal.js   — serves the embedded goal.js snippet
 func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 	mux := http.NewServeMux()
@@ -250,10 +250,43 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 	})
 
 	mux.HandleFunc("/api/stats", func(w http.ResponseWriter, r *http.Request) {
-		// Placeholder: dashboard stats endpoint. Auth via magic-link
-		// session will be wired here in the hosted rewrite.
-		// For now, return a 501 so it's clearly not done.
-		http.Error(w, "stats endpoint not yet implemented", http.StatusNotImplemented)
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if cfg.Store == nil {
+			http.Error(w, "store not configured", http.StatusInternalServerError)
+			return
+		}
+
+		now := time.Now().UTC()
+		// Default: last 7 days.
+		end := now
+		start := end.AddDate(0, 0, -7)
+
+		if s := r.URL.Query().Get("start"); s != "" {
+			if t, err := time.Parse(time.RFC3339, s); err == nil {
+				start = t
+			}
+		}
+		if e := r.URL.Query().Get("end"); e != "" {
+			if t, err := time.Parse(time.RFC3339, e); err == nil {
+				end = t
+			}
+		}
+
+		stats, err := cfg.Store.QueryStats(start, end)
+		if err != nil {
+			log.Println("goal: stats query error:", err)
+			http.Error(w, "stats query failed", http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if err := json.NewEncoder(w).Encode(stats); err != nil {
+			log.Println("goal: stats encode error:", err)
+		}
 	})
 
 	// Serve the embedded goal.js snippet.

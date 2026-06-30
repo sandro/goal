@@ -4,7 +4,6 @@ import (
 	"context"
 	"embed"
 	"fmt"
-	"io/fs"
 	"log"
 	"net/http"
 	"strings"
@@ -79,12 +78,10 @@ func Stop() {
 func migrate() {
 	conn := pool.CheckoutWriter()
 	defer pool.CheckinWriter(conn)
-	sub, err := fs.Sub(migrationsDir, "migrations")
-	if err != nil {
-		log.Println("goal: could not access migrations subdir:", err)
-		return
-	}
-	migrator := imigrate.NewIMigrator(conn, sub)
+	// migrationsDir embeds migrations/*.sql. Pass it directly with
+	// Dirname="migrations" so imigrate reads from the embed root + "/migrations".
+	// (Using fs.Sub + "." produces "./<file>" paths that embed.FS rejects.)
+	migrator := imigrate.NewIMigrator(conn, migrationsDir)
 	migrator.Logger = imigrate.DiscardLogger
 	if err := migrator.Up(-1, 0); err != nil {
 		log.Println("goal: migration error:", err)

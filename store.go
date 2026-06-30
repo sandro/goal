@@ -157,35 +157,45 @@ func (s *SQLiteStore) Summarize(date time.Time) error {
 }
 
 func (s *SQLiteStore) QueryStats(start, end time.Time) (*Stats, error) {
+	startMs := start.UnixMilli()
+	endMs := end.UnixMilli()
 	startUnix := start.Unix()
 	endUnix := end.Unix()
 
 	var stats Stats
 
-	// Total + unique + bot counts from raw hits.
+	// Scalar count queries: sqx.Get expects a struct dest, so use a
+	// single-field wrapper.
 	type countRow struct {
-		Num      int64 `db:"num"`
-		IsBot    bool  `db:"is_bot"`
+		Num int64 `db:"num"`
 	}
-	// We do separate queries for clarity; for a hot dashboard these could
-	// be combined into one.
-	err := s.pool.Get(&stats.TotalHits,
-		`SELECT count(*) FROM hits WHERE created_at >= ? AND created_at < ?`,
-		startUnix*1000, endUnix*1000)
-	if err != nil {
-		return nil, err
-	}
-	err = s.pool.Get(&stats.UniqueVisitors,
-		`SELECT count(DISTINCT visitor_id) FROM hits WHERE created_at >= ? AND created_at < ? AND visitor_id != ''`,
-		startUnix*1000, endUnix*1000)
-	if err != nil {
-		return nil, err
-	}
-	err = s.pool.Get(&stats.BotHits,
-		`SELECT count(*) FROM hits WHERE created_at >= ? AND created_at < ? AND is_bot = 1`,
-		startUnix*1000, endUnix*1000)
-	if err != nil {
-		return nil, err
+
+	var err error
+	{
+		var c countRow
+		err = s.pool.Get(&c,
+			`SELECT count(*) as num FROM hits WHERE created_at >= ? AND created_at < ?`,
+			startMs, endMs)
+		if err != nil {
+			return nil, err
+		}
+		stats.TotalHits = c.Num
+		var u countRow
+		err = s.pool.Get(&u,
+			`SELECT count(DISTINCT visitor_id) as num FROM hits WHERE created_at >= ? AND created_at < ? AND visitor_id != ''`,
+			startMs, endMs)
+		if err != nil {
+			return nil, err
+		}
+		stats.UniqueVisitors = u.Num
+		var b countRow
+		err = s.pool.Get(&b,
+			`SELECT count(*) as num FROM hits WHERE created_at >= ? AND created_at < ? AND is_bot = 1`,
+			startMs, endMs)
+		if err != nil {
+			return nil, err
+		}
+		stats.BotHits = b.Num
 	}
 
 	// Top paths from hits_summary (aggregated, fast).

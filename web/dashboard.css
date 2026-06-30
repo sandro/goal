@@ -1,0 +1,85 @@
+/* goal dashboard — styles on top of grit.css */
+
+:root {
+  --goal-bg: var(--grit-bg, #fafafa);
+  --goal-card-pad: 1.5rem;
+}
+
+body {
+  background: var(--goal-bg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+h1 { margin: 0; }
+h2 { font-size: 1.1rem; margin: 0 0 0.75rem; }
+
+/* Stat cards */
+.stat-value {
+  font-size: 2rem;
+  font-weight: 700;
+  margin: 0.25rem 0;
+  line-height: 1;
+}
+
+.stat-card .card-body { padding: var(--goal-card-pad); }
+
+/* Tables */
+.table-striped {
+  width: 100%;
+  border-collapse: collapse;
+}
+.table-striped th,
+.table-striped td {
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+}
+.table-striped th {
+  font-weight: 600;
+  border-bottom: 2px solid var(--grit-border, #e0e0e0);
+}
+.table-striped td { border-bottom: 1px solid var(--grit-border, #eee); }
+.table-striped tr:nth-child(even) { background: var(--grit-hover, #f7f7f7); }
+.table-striped .num { text-align: right; font-variant-numeric: tabular-nums; }
+.table-striped .mono {
+  font-family: "SF Mono", "Fira Code", Menlo, monospace;
+  font-size: 0.85rem;
+}
+
+/* Breakdown bars */
+.breakdown-row {
+  display: grid;
+  grid-template-columns: minmax(80px, 160px) 1fr 60px;
+  gap: 0.75rem;
+  align-items: center;
+  padding: 0.2rem 0;
+}
+.breakdown-name {
+  font-size: 0.85rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.breakdown-num {
+  text-align: right;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+.bar-wrap {
+  background: var(--grit-border, #e8e8e8);
+  border-radius: 4px;
+  height: 8px;
+  overflow: hidden;
+}
+.bar {
+  background: var(--grit-primary, #0066ff);
+  height: 100%;
+  border-radius: 4px;
+  transition: width 0.3s ease;
+}
+
+/* Range selector */
+.range-selector .btn { cursor: pointer; }
+
+/* Dark mode tweaks */
+.dark .table-striped tr:nth-child(even) { background: rgba(255,255,255,0.03); }
+.dark .bar-wrap { background: rgba(255,255,255,0.1); }

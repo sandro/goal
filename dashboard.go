@@ -1,0 +1,76 @@
+package goal
+
+import (
+	_ "embed"
+	"net/http"
+)
+
+//go:embed web/coup.bundle.js
+var coupBundle []byte
+
+//go:embed web/grit.min.css
+var gritCSS []byte
+
+//go:embed web/dashboard.html
+var dashboardHTML []byte
+
+//go:embed web/dashboard.js
+var dashboardJS []byte
+
+//go:embed web/dashboard.css
+var dashboardCSS []byte
+
+// DashboardMux returns a ServeMux serving the self-hosted dashboard UI.
+// No auth — intended for single-user self-host behind a proxy/firewall.
+//
+// Routes:
+//
+//	GET /         → redirect to /dashboard
+//	GET /dashboard       → dashboard.html
+//	GET /dashboard/app.js  → dashboard.js (coup app)
+//	GET /dashboard/app.css → dashboard.css
+//	GET /dashboard/coup.js → coup.bundle.js
+//	GET /dashboard/grit.css → grit.min.css
+func DashboardMux() *http.ServeMux {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/dashboard", http.StatusFound)
+	})
+
+	mux.HandleFunc("GET /dashboard", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(dashboardHTML)
+	})
+
+	serveStatic := func(path string, content []byte, contentType string) {
+		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", contentType)
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+			_, _ = w.Write(content)
+		})
+	}
+
+	serveStatic("/dashboard/app.js", dashboardJS, "application/javascript")
+	serveStatic("/dashboard/app.css", dashboardCSS, "text/css")
+	serveStatic("/dashboard/coup.js", coupBundle, "application/javascript")
+	serveStatic("/dashboard/grit.css", gritCSS, "text/css")
+
+	return mux
+}
+
+// ComposeMux combines the collector mux (beacon + stats API + goal.js) and
+// the dashboard mux into a single ServeMux. The collector takes /api/* and
+// /goal.js; the dashboard takes / and /dashboard/*. This is the single mux
+// a self-hosted server serves.
+func ComposeMux(collector, dashboard *http.ServeMux) *http.ServeMux {
+	top := http.NewServeMux()
+	// Collector routes: exact-match the API paths and the beacon snippet.
+	top.Handle("POST /api/hit", collector)
+	top.Handle("GET /api/stats", collector)
+	top.Handle("GET /goal.js", collector)
+	// Dashboard routes.
+	top.Handle("/", dashboard)
+	return top
+}
