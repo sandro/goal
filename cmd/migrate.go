@@ -1,7 +1,6 @@
 package main
 
 import (
-	"net/http"
 	"os"
 
 	"github.com/sandro/go-sqlite-lite/sqx"
@@ -10,8 +9,9 @@ import (
 
 func main() {
 	myDB := sqx.NewConn("file:db.sqlite3", false)
-	fs := http.Dir("")
-	migrator := imigrate.NewIMigrator(myDB, fs)
-	imigrate.CLI(migrator)
-	os.Exit(0)
+	fsys := os.DirFS(".")
+	migrator := imigrate.NewIMigrator(myDB, fsys)
+	if err := imigrate.CLI(migrator); err != nil {
+		os.Exit(1)
+	}
 }

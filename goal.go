@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"strings"
@@ -39,7 +40,6 @@ var Config Configuration
 var hitQueue chan Hit
 var updateHitQueue chan Hit
 var started = false
-var pollStop = make(chan bool)
 var pool *sqx.DBPool
 var ErrNotStarted = fmt.Errorf("goal not started. Use Start function")
 var ctx context.Context
@@ -60,13 +60,18 @@ func Start(config ...Configuration) {
 	updateHitQueue = make(chan Hit, Config.HitBufferSize)
 	pool = sqx.NewDBPool("file:"+Config.DBPath, 5)
 	migrate()
-	go poll()
-	go summarizeJob()
+	go poll(ctx)
+	go summarizeJob(ctx)
 	started = true
 }
 
+// Stop cancels the background context, which unblocks poll and summarizeJob.
+// It then waits for both goroutines to finish so a final flush completes
+// before Stop returns. Safe to call once; calling Stop without Start is a no-op.
 func Stop() {
-	pollStop <- true
+	if !started {
+		return
+	}
 	ctxCancel()
 	started = false
 }
@@ -74,18 +79,25 @@ func Stop() {
 func migrate() {
 	conn := pool.CheckoutWriter()
 	defer pool.CheckinWriter(conn)
-	migrator := imigrate.NewIMigrator(conn, http.FS(migrationsDir))
-	imigrate.Logger = imigrate.DiscardLogger
-	migrator.Up(-1, 0)
+	sub, err := fs.Sub(migrationsDir, "migrations")
+	if err != nil {
+		log.Println("goal: could not access migrations subdir:", err)
+		return
+	}
+	migrator := imigrate.NewIMigrator(conn, sub)
+	migrator.Logger = imigrate.DiscardLogger
+	if err := migrator.Up(-1, 0); err != nil {
+		log.Println("goal: migration error:", err)
+	}
 }
 
-func poll() {
+func poll(pctx context.Context) {
 	ticker := time.NewTicker(Config.PersistInterval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-pollStop:
-			persistHits()
+		case <-pctx.Done():
+			persistHits() // final flush of anything still buffered
 			return
 		case <-ticker.C:
 			persistHits()
@@ -253,7 +265,7 @@ func Record(req *http.Request, extra RecordExtra) (error, string) {
 		IsBot:            isbot.Is(isbot.Bot(r)),
 		CreatedAt:        time.Now().UnixMilli(),
 	}
-	hitQueue <- hit
+	sendHit(hitQueue, hit)
 	return nil, hit.ID
 }
 
@@ -274,24 +286,39 @@ func Update(extra RecordExtra) error {
 		Path:             extra.Path,
 		Query:            extra.Query,
 	}
-	updateHitQueue <- hit
+	sendHit(updateHitQueue, hit)
 	return nil
+}
+
+// sendHit enqueues a hit without blocking the request handler. If the buffer
+// is full (sustained load beyond the flusher's throughput) the hit is dropped
+// rather than stalling the response. Callers that must not lose data should
+// size HitBufferSize for their peak rate.
+func sendHit(ch chan Hit, hit Hit) {
+	select {
+	case ch <- hit:
+	default:
+		log.Println("goal: hit buffer full, dropping hit", hit.ID)
+	}
 }
 
 func SqxSelect(dest interface{}, sql string, args ...interface{}) error {
 	return pool.Select(dest, sql, args...)
 }
 
-func summarizeJob() {
+func summarizeJob(sctx context.Context) {
 	now := time.Now().UTC()
 	tomorrow := now.AddDate(0, 0, 1).Truncate(dayDuration)
 	SummarizeTables(tomorrow.Add(-dayDuration))
-	timer := time.NewTicker(tomorrow.Sub(now))
+	ticker := time.NewTicker(tomorrow.Sub(now))
+	defer ticker.Stop()
 	for {
 		select {
-		case today := <-timer.C:
+		case today := <-ticker.C:
+			// After the first fire (tomorrow), reset to a steady 24h interval.
+			ticker.Reset(dayDuration)
 			SummarizeTables(today.Add(-dayDuration).Truncate(dayDuration))
-		case <-ctx.Done():
+		case <-sctx.Done():
 			return
 		}
 	}

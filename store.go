@@ -1,0 +1,253 @@
+package goal
+
+import (
+	"sync"
+	"time"
+
+	"github.com/sandro/go-sqlite-lite/sqx"
+)
+
+// Store is the storage abstraction for hit data. Self-host uses SQLiteStore
+// (go-sqlite-lite); the hosted version will implement this against Postgres.
+// The interface keeps query/insert semantics identical so migrations and
+// business logic are shared across both deployments.
+type Store interface {
+	// InsertHit persists a single hit. Called from the background flusher.
+	InsertHit(hit Hit) error
+	// UpdateHit merges browser-side supplementary data (title, time_on_page,
+	// viewport) into an existing hit by id. Called from the flusher.
+	UpdateHit(hit Hit) error
+	// Summarize rolls up raw hits for a given date into hits_summary and
+	// named_counts. Idempotent: clears existing rows for the date first.
+	Summarize(date time.Time) error
+	// QueryStats retrieves aggregated statistics for a date range. The
+	// concrete result shape is defined by the SQLite implementation; the
+	// Postgres implementation will match it.
+	QueryStats(start, end time.Time) (*Stats, error)
+	// Close releases underlying resources.
+	Close() error
+}
+
+// Stats holds aggregated analytics for a date range, returned by QueryStats.
+type Stats struct {
+	TotalHits      int64
+	UniqueVisitors int64
+	BotHits        int64
+	// ByPath is a slice of path-level counts, sorted by num desc.
+	ByPath []PathCount
+	// NamedCounts groups referer/browser/os/viewport counts by type.
+	NamedCounts map[string][]NamedCount
+}
+
+type PathCount struct {
+	Path  string
+	Title string
+	Num   int64
+}
+
+type NamedCount struct {
+	Type string
+	Name string
+	Num  int64
+}
+
+// SQLiteStore implements Store using go-sqlite-lite's DBPool.
+type SQLiteStore struct {
+	pool *sqx.DBPool
+}
+
+// NewSQLiteStore creates a Store backed by a SQLite file at dbPath with a
+// connection pool of the given size. The caller is responsible for running
+// migrations (via Start/migrate) before using the store.
+func NewSQLiteStore(dbPath string, poolSize int) *SQLiteStore {
+	return &SQLiteStore{pool: sqx.NewDBPool("file:"+dbPath, poolSize)}
+}
+
+func (s *SQLiteStore) Close() error {
+	s.pool.Close()
+	return nil
+}
+
+func (s *SQLiteStore) InsertHit(hit Hit) error {
+	conn := s.pool.CheckoutWriter()
+	defer s.pool.CheckinWriter(conn)
+	_, err := conn.Exec2(
+		`INSERT INTO hits (id, path, query, visitor_id, ip, referer, user_agent, browser, os, response_time, is_bot, title, time_on_page, width, height, device_pixel_ratio, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET
+			path=excluded.path, query=excluded.query, visitor_id=excluded.visitor_id,
+			ip=excluded.ip, referer=excluded.referer, user_agent=excluded.user_agent,
+			browser=excluded.browser, os=excluded.os, response_time=excluded.response_time,
+			is_bot=excluded.is_bot`,
+		hit.ID, hit.Path, hit.Query, hit.VisitorID, hit.IP, hit.Referer,
+		hit.UserAgent, hit.Browser, hit.OS, hit.ResponseTime, hit.IsBot,
+		hit.Title, hit.TimeOnPage, hit.Width, hit.Height, hit.DevicePixelRatio,
+		hit.CreatedAt,
+	)
+	return err
+}
+
+func (s *SQLiteStore) UpdateHit(hit Hit) error {
+	conn := s.pool.CheckoutWriter()
+	defer s.pool.CheckinWriter(conn)
+	_, err := conn.Exec2(
+		`INSERT INTO hits (id, title, time_on_page, width, height, device_pixel_ratio, path, query)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET
+			title=coalesce(excluded.title, title),
+			time_on_page=coalesce(excluded.time_on_page, time_on_page),
+			width=coalesce(excluded.width, width),
+			height=coalesce(excluded.height, height),
+			device_pixel_ratio=coalesce(excluded.device_pixel_ratio, device_pixel_ratio),
+			path=coalesce(excluded.path, path),
+			query=coalesce(excluded.query, query)`,
+		hit.ID, hit.Title, hit.TimeOnPage, hit.Width, hit.Height,
+		hit.DevicePixelRatio, hit.Path, hit.Query,
+	)
+	return err
+}
+
+func (s *SQLiteStore) Summarize(date time.Time) error {
+	dateUnix := date.Unix()
+
+	if err := s.pool.Exec("DELETE FROM hits_summary WHERE date = ?", dateUnix); err != nil {
+		return err
+	}
+	if err := s.pool.Exec("DELETE FROM named_counts WHERE date = ?", dateUnix); err != nil {
+		return err
+	}
+
+	err := s.pool.Exec(`
+		INSERT INTO hits_summary (path, query, title, response_time, time_on_page, is_bot, num, date)
+		SELECT path, query, title, cast(avg(response_time) as int), cast(avg(time_on_page) as int), is_bot, count(*) c, unixepoch(date(created_at/1000, 'unixepoch')) the_date
+		FROM hits
+		WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ?
+		GROUP BY path, query, title, is_bot, the_date
+	`, dateUnix)
+	if err != nil {
+		return err
+	}
+
+	minCount := 10
+	for _, col := range []string{"referer", "browser", "os"} {
+		err = s.pool.Exec(`
+			INSERT INTO named_counts (type, name, num, date)
+			SELECT '`+col+`', `+col+`, count(*) c, unixepoch(date(created_at/1000, 'unixepoch')) the_date
+			FROM hits
+			WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ?
+			AND `+col+` != ''
+			GROUP BY `+col+`
+			HAVING c > ?
+		`, dateUnix, minCount)
+		if err != nil {
+			return err
+		}
+	}
+
+	err = s.pool.Exec(`
+		INSERT INTO named_counts (type, name, num, date)
+		SELECT 'WxH', wh, count(*) c, the_date
+		FROM (SELECT width || 'x' || height as wh, unixepoch(date(created_at/1000, 'unixepoch')) the_date from hits
+			WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ? AND width IS NOT NULL AND height IS NOT NULL
+		)
+		GROUP BY wh, the_date
+		HAVING c > ?
+	`, dateUnix, minCount)
+	return err
+}
+
+func (s *SQLiteStore) QueryStats(start, end time.Time) (*Stats, error) {
+	startUnix := start.Unix()
+	endUnix := end.Unix()
+
+	var stats Stats
+
+	// Total + unique + bot counts from raw hits.
+	type countRow struct {
+		Num      int64 `db:"num"`
+		IsBot    bool  `db:"is_bot"`
+	}
+	// We do separate queries for clarity; for a hot dashboard these could
+	// be combined into one.
+	err := s.pool.Get(&stats.TotalHits,
+		`SELECT count(*) FROM hits WHERE created_at >= ? AND created_at < ?`,
+		startUnix*1000, endUnix*1000)
+	if err != nil {
+		return nil, err
+	}
+	err = s.pool.Get(&stats.UniqueVisitors,
+		`SELECT count(DISTINCT visitor_id) FROM hits WHERE created_at >= ? AND created_at < ? AND visitor_id != ''`,
+		startUnix*1000, endUnix*1000)
+	if err != nil {
+		return nil, err
+	}
+	err = s.pool.Get(&stats.BotHits,
+		`SELECT count(*) FROM hits WHERE created_at >= ? AND created_at < ? AND is_bot = 1`,
+		startUnix*1000, endUnix*1000)
+	if err != nil {
+		return nil, err
+	}
+
+	// Top paths from hits_summary (aggregated, fast).
+	err = s.pool.Select(&stats.ByPath,
+		`SELECT path, title, sum(num) as num FROM hits_summary
+		 WHERE date >= ? AND date < ? GROUP BY path, title ORDER BY num DESC LIMIT 50`,
+		startUnix, endUnix)
+	if err != nil {
+		return nil, err
+	}
+
+	// Named counts (referer/browser/os/viewport) for the range.
+	var named []struct {
+		Type string `db:"type"`
+		Name string `db:"name"`
+		Num  int64  `db:"num"`
+	}
+	err = s.pool.Select(&named,
+		`SELECT type, name, sum(num) as num FROM named_counts
+		 WHERE date >= ? AND date < ? GROUP BY type, name ORDER BY type, num DESC`,
+		startUnix, endUnix)
+	if err != nil {
+		return nil, err
+	}
+	stats.NamedCounts = make(map[string][]NamedCount)
+	for _, n := range named {
+		stats.NamedCounts[n.Type] = append(stats.NamedCounts[n.Type], NamedCount{
+			Type: n.Type, Name: n.Name, Num: n.Num,
+		})
+	}
+
+	return &stats, nil
+}
+
+// siteAPIKey maps a collector API key to a site identifier. In self-host mode
+// there's typically one site; in hosted mode this maps the public key in the
+// JS snippet to the internal site/tenant. The lookup is guarded by a mutex
+// since keys are added/removed at runtime when sites are provisioned.
+type siteRegistry struct {
+	mu   sync.RWMutex
+	keys map[string]string // api_key → site_id
+}
+
+func newSiteRegistry() *siteRegistry {
+	return &siteRegistry{keys: make(map[string]string)}
+}
+
+func (sr *siteRegistry) Add(apiKey, siteID string) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.keys[apiKey] = siteID
+}
+
+func (sr *siteRegistry) Remove(apiKey string) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	delete(sr.keys, apiKey)
+}
+
+// Lookup returns the site_id for a given API key, or "" if not found.
+func (sr *siteRegistry) Lookup(apiKey string) string {
+	sr.mu.RLock()
+	defer sr.mu.RUnlock()
+	return sr.keys[apiKey]
+}
