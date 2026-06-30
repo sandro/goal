@@ -6,15 +6,15 @@ PRAGMA foreign_keys = ON;
 
 BEGIN;
   CREATE TABLE hits_summary (
-		id int PRIMARY KEY,
 		path text not null,
 		query text,
 		title text,
 		response_time int,
 		time_on_page int,
 		is_bot boolean not null default 0 check (is_bot in (0,1)),
-    num int not null,
-		date int not null default (unixepoch('now'))
+		num int not null,
+		date int not null,
+		PRIMARY KEY (path, query, title, is_bot, date)
 	);
 COMMIT;
 

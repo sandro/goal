@@ -298,13 +298,23 @@ func summarizeJob() {
 }
 
 func SummarizeTables(date time.Time) {
+	dateUnix := date.Unix()
+
+	// Idempotent: clear any existing rows for this date before re-inserting.
+	if err := pool.Exec("DELETE FROM hits_summary WHERE date = ?", dateUnix); err != nil {
+		log.Println("Could not clear hits_summary", err)
+	}
+	if err := pool.Exec("DELETE FROM named_counts WHERE date = ?", dateUnix); err != nil {
+		log.Println("Could not clear named_counts", err)
+	}
+
 	err := pool.Exec(`
 		INSERT INTO hits_summary (path, query, title, response_time, time_on_page, is_bot, num, date)
 		SELECT path, query, title, cast(avg(response_time) as int), cast(avg(time_on_page) as int), is_bot, count(*) c, unixepoch(date(created_at/1000, 'unixepoch')) the_date
 		FROM hits
 		WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ?
 		GROUP BY path, query, title, is_bot, the_date
-`, date.Unix())
+`, dateUnix)
 	if err != nil {
 		log.Println("Could not insert hits_summary", err)
 	}
@@ -321,21 +331,23 @@ func SummarizeTables(date time.Time) {
 			GROUP BY %s
 			HAVING c > %d
 	`, col, col, col, col, minCount)
-		err = pool.Exec(sql, date.Unix())
+		err = pool.Exec(sql, dateUnix)
 		if err != nil {
 			log.Println("Could not insert named_counts", col, err)
 		}
 	}
+	// WxH: compute width||'x'||height in the inner query so the outer
+	// GROUP BY can reference the wh alias. NULL width/height excluded.
 	sql := fmt.Sprintf(`
 		INSERT INTO named_counts (type, name, num, date)
 		SELECT 'WxH', wh, count(*) c, the_date
 		FROM (SELECT width || 'x' || height as wh, unixepoch(date(created_at/1000, 'unixepoch')) the_date from hits
-			WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ? AND wh IS NOT NULL
+			WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ? AND width IS NOT NULL AND height IS NOT NULL
 		)
-		GROUP BY wh
+		GROUP BY wh, the_date
 		HAVING c > %d
 `, minCount)
-	err = pool.Exec(sql, date.Unix())
+	err = pool.Exec(sql, dateUnix)
 	if err != nil {
 		log.Println("Could not insert named_counts", "WxH", err)
 	}

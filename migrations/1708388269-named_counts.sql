@@ -6,11 +6,11 @@ PRAGMA foreign_keys = ON;
 
 BEGIN;
   CREATE TABLE named_counts(
-    id integer primary key,
     type text not null, -- referer, width x height, browser, os
     name text not null,
     num int not null,
-    date int not null default (unixepoch('now'))
+    date int not null,
+    PRIMARY KEY (type, name, date)
 );
 COMMIT;
 

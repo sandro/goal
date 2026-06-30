@@ -37,22 +37,25 @@ func parseIP(r *http.Request) string {
 
 func parseBrowser(r *http.Request) string {
 	ua := r.UserAgent()
-	if strings.Contains(ua, "OPR") || strings.Contains(ua, "OPT") {
-		return "Opera"
-	} else if strings.Contains(ua, "Chrome") {
-		return "Chrome"
-	} else if strings.Contains(ua, "Firefox") || strings.Contains(ua, "FxiOS") {
-		return "Firefox"
-	} else if strings.Contains(ua, "Trident") {
-		return "Internet Explorer"
-	} else if strings.Contains(ua, "Safari") {
-		return "Safari"
-	} else if strings.Contains(ua, "Edg") {
+	// Order matters: check specific Chromium forks before generic Chrome,
+	// and Edge before Safari, since both include "Chrome" and "Safari" in their UAs.
+	switch {
+	case strings.Contains(ua, "Edg"):
 		return "Edge"
-	} else if strings.Contains(ua, "Vivaldi") {
+	case strings.Contains(ua, "OPR"), strings.Contains(ua, "OPT"):
+		return "Opera"
+	case strings.Contains(ua, "Vivaldi"):
 		return "Vivaldi"
-	} else if strings.Contains(ua, "YaBrowser") {
+	case strings.Contains(ua, "YaBrowser"):
 		return "Yandex"
+	case strings.Contains(ua, "Firefox"), strings.Contains(ua, "FxiOS"):
+		return "Firefox"
+	case strings.Contains(ua, "Trident"):
+		return "Internet Explorer"
+	case strings.Contains(ua, "Chrome"):
+		return "Chrome"
+	case strings.Contains(ua, "Safari"):
+		return "Safari"
 	}
 	return ""
 }

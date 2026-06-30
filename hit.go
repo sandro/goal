@@ -3,7 +3,6 @@ package goal
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"fmt"
 	"strings"
 )
 
@@ -28,13 +27,12 @@ type Hit struct {
 }
 
 func GenHitID() string {
-	size := 10
-	var buf [12]byte
-	var b64 string
-	for len(b64) < size {
-		rand.Read(buf[:])
-		b64 = base64.StdEncoding.EncodeToString(buf[:])
-		b64 = strings.NewReplacer("+", "", "/", "").Replace(b64)
+	const size = 10
+	var buf [8]byte // 8 bytes → 11 base64 chars after stripping
+	if _, err := rand.Read(buf[:]); err != nil {
+		panic("crypto/rand failed: " + err.Error())
 	}
-	return fmt.Sprintf("%s", b64[0:size])
+	b64 := base64.StdEncoding.EncodeToString(buf[:])
+	b64 = strings.NewReplacer("+", "", "/", "").Replace(b64)
+	return b64[:size] // 11 chars available, slice to 10
 }
