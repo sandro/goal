@@ -69,6 +69,7 @@ func ComposeMux(collector, dashboard *http.ServeMux) *http.ServeMux {
 	// Collector routes: exact-match the API paths and the beacon snippet.
 	top.Handle("POST /api/hit", collector)
 	top.Handle("GET /api/stats", collector)
+	top.Handle("GET /api/timeseries", collector)
 	top.Handle("GET /goal.js", collector)
 	// Dashboard routes.
 	top.Handle("/", dashboard)

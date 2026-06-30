@@ -289,6 +289,51 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 		}
 	})
 
+	mux.HandleFunc("/api/timeseries", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if cfg.Store == nil {
+			http.Error(w, "store not configured", http.StatusInternalServerError)
+			return
+		}
+
+		now := time.Now().UTC()
+		end := now
+		start := end.AddDate(0, 0, -7)
+
+		if s := r.URL.Query().Get("start"); s != "" {
+			if t, err := time.Parse(time.RFC3339, s); err == nil {
+				start = t
+			}
+		}
+		if e := r.URL.Query().Get("end"); e != "" {
+			if t, err := time.Parse(time.RFC3339, e); err == nil {
+				end = t
+			}
+		}
+
+		// Hourly buckets for short ranges, daily for longer ones.
+		bucket := "day"
+		if end.Sub(start) <= 36*time.Hour {
+			bucket = "hour"
+		}
+
+		points, err := cfg.Store.QueryTimeseries(start, end, bucket)
+		if err != nil {
+			log.Println("goal: timeseries query error:", err)
+			http.Error(w, "timeseries query failed", http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if err := json.NewEncoder(w).Encode(TimeseriesResponse{Bucket: bucket, Points: points}); err != nil {
+			log.Println("goal: timeseries encode error:", err)
+		}
+	})
+
 	// Serve the embedded goal.js snippet.
 	mux.HandleFunc("/goal.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript")

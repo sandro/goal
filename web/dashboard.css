@@ -79,6 +79,23 @@ h2 { font-size: 1.1rem; margin: 0 0 0.75rem; }
 
 /* Range selector */
 .range-selector .btn { cursor: pointer; }
+.range-divider { width: 1px; height: 24px; background: var(--grit-border, #e0e0e0); margin: 0 0.5rem; }
+.auto-refresh-label { display: flex; align-items: center; gap: 0.4rem; cursor: pointer; }
+.auto-refresh-label input { cursor: pointer; }
+
+/* Custom range picker */
+.custom-range { align-items: flex-end; }
+.custom-range label { display: flex; flex-direction: column; gap: 0.25rem; }
+.custom-range input[type="date"] { padding: 0.25rem 0.5rem; border: 1px solid var(--grit-border, #ccc); border-radius: 4px; font: inherit; }
+
+/* Time-series chart */
+.ts-chart { width: 100%; max-height: 240px; }
+.ts-bar { fill: var(--grit-primary, #0066ff); transition: fill 0.2s; }
+.ts-bar:hover { fill: var(--grit-primary-dark, #0044cc); }
+.ts-axis-label { font-size: 10px; fill: var(--grit-muted, #888); }
+
+/* Wrap utility for range buttons */
+.wrap { flex-wrap: wrap; }
 
 /* Dark mode tweaks */
 .dark .table-striped tr:nth-child(even) { background: rgba(255,255,255,0.03); }

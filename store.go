@@ -24,15 +24,20 @@ type Store interface {
 	// concrete result shape is defined by the SQLite implementation; the
 	// Postgres implementation will match it.
 	QueryStats(start, end time.Time) (*Stats, error)
+	// QueryTimeseries returns hit counts bucketed by hour or day.
+	QueryTimeseries(start, end time.Time, bucket string) ([]TimeseriesPoint, error)
 	// Close releases underlying resources.
 	Close() error
 }
 
 // Stats holds aggregated analytics for a date range, returned by QueryStats.
 type Stats struct {
-	TotalHits      int64
-	UniqueVisitors int64
-	BotHits        int64
+	TotalHits       int64
+	UniqueVisitors  int64
+	BotHits         int64
+	AvgTimeOnPage   int64            // ms, 0 if no data
+	BounceRate      float64          // 0-100
+	DeviceBreakdown map[string]int64 // Mobile/Tablet/Desktop/Unknown
 	// ByPath is a slice of path-level counts, sorted by num desc.
 	ByPath []PathCount
 	// NamedCounts groups referer/browser/os/viewport counts by type.
@@ -49,6 +54,18 @@ type NamedCount struct {
 	Type string
 	Name string
 	Num  int64
+}
+
+// TimeseriesPoint is a single bucket in a time-series of hit counts.
+type TimeseriesPoint struct {
+	Bucket int64 // unix timestamp (seconds) at bucket start
+	Hits   int64
+}
+
+// TimeseriesResponse is the JSON shape returned by /api/timeseries.
+type TimeseriesResponse struct {
+	Bucket string // "hour" or "day"
+	Points []TimeseriesPoint
 }
 
 // SQLiteStore implements Store using go-sqlite-lite's DBPool.
@@ -198,6 +215,63 @@ func (s *SQLiteStore) QueryStats(start, end time.Time) (*Stats, error) {
 		stats.BotHits = b.Num
 	}
 
+	// Avg time on page (only count hits with time_on_page > 0).
+	{
+		var t countRow
+		err = s.pool.Get(&t,
+			`SELECT cast(avg(time_on_page) as int) as num FROM hits
+			 WHERE created_at >= ? AND created_at < ? AND time_on_page > 0`,
+			startMs, endMs)
+		if err != nil {
+			return nil, err
+		}
+		stats.AvgTimeOnPage = t.Num
+	}
+
+	// Bounce rate: visitors with exactly 1 hit / total unique visitors.
+	{
+		var bounces countRow
+		err = s.pool.Get(&bounces,
+			`SELECT count(*) as num FROM (
+				SELECT visitor_id, count(*) as c FROM hits
+				WHERE created_at >= ? AND created_at < ? AND visitor_id != ''
+				GROUP BY visitor_id HAVING c = 1
+			)`, startMs, endMs)
+		if err != nil {
+			return nil, err
+		}
+		if stats.UniqueVisitors > 0 {
+			stats.BounceRate = float64(bounces.Num) / float64(stats.UniqueVisitors) * 100
+		}
+	}
+
+	// Device breakdown from viewport width.
+	{
+		var devices []struct {
+			Device string `db:"device"`
+			Num    int64  `db:"num"`
+		}
+		err = s.pool.Select(&devices,
+			`SELECT
+				CASE
+					WHEN width IS NULL OR width = 0 THEN 'Unknown'
+					WHEN width < 768 THEN 'Mobile'
+					WHEN width < 1024 THEN 'Tablet'
+					ELSE 'Desktop'
+				END as device,
+				count(*) as num
+			 FROM hits
+			 WHERE created_at >= ? AND created_at < ?
+			 GROUP BY device`, startMs, endMs)
+		if err != nil {
+			return nil, err
+		}
+		stats.DeviceBreakdown = make(map[string]int64)
+		for _, d := range devices {
+			stats.DeviceBreakdown[d.Device] = d.Num
+		}
+	}
+
 	// Top paths from hits_summary (aggregated, fast).
 	err = s.pool.Select(&stats.ByPath,
 		`SELECT path, title, sum(num) as num FROM hits_summary
@@ -228,6 +302,39 @@ func (s *SQLiteStore) QueryStats(start, end time.Time) (*Stats, error) {
 	}
 
 	return &stats, nil
+}
+
+func (s *SQLiteStore) QueryTimeseries(start, end time.Time, bucket string) ([]TimeseriesPoint, error) {
+	startMs := start.UnixMilli()
+	endMs := end.UnixMilli()
+
+	var divisorMs int64
+	if bucket == "hour" {
+		divisorMs = 3600000 // ms per hour
+	} else {
+		divisorMs = 86400000 // ms per day
+	}
+	bucketSecs := divisorMs / 1000
+
+	var rows []struct {
+		Bucket int64 `db:"bucket"`
+		Hits   int64 `db:"hits"`
+	}
+	err := s.pool.Select(&rows,
+		`SELECT (created_at / ?) * ? as bucket, count(*) as hits
+		 FROM hits
+		 WHERE created_at >= ? AND created_at < ?
+		 GROUP BY bucket ORDER BY bucket`,
+		divisorMs, bucketSecs, startMs, endMs)
+	if err != nil {
+		return nil, err
+	}
+
+	points := make([]TimeseriesPoint, len(rows))
+	for i, r := range rows {
+		points[i] = TimeseriesPoint{Bucket: r.Bucket, Hits: r.Hits}
+	}
+	return points, nil
 }
 
 // siteAPIKey maps a collector API key to a site identifier. In self-host mode
