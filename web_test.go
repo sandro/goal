@@ -1,0 +1,303 @@
+package goal
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestBeaconPostJSON(t *testing.T) {
+	store := testStore(t)
+
+	mux := NewCollectorMux(CollectorConfig{
+		Store:  store,
+		Sites:  newSiteRegistry(),
+		Secure: false,
+	})
+
+	body := `{"hit_id":"beacon-1","path":"/about","title":"About","width":1920,"height":1080,"time_on_page":5000,"device_pixel_ratio":2}`
+	req := httptest.NewRequest("POST", "/api/hit", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/120.0.0.0")
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNoContent {
+		t.Errorf("beacon status = %d, want 204", rec.Code)
+	}
+
+	// Verify the hit was stored.
+	stats, err := store.QueryStats(time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("QueryStats: %v", err)
+	}
+	if stats.TotalHits != 1 {
+		t.Errorf("TotalHits = %d, want 1 (beacon not stored?)", stats.TotalHits)
+	}
+}
+
+func TestBeaconPostForm(t *testing.T) {
+	store := testStore(t)
+
+	mux := NewCollectorMux(CollectorConfig{
+		Store: store,
+		Sites: newSiteRegistry(),
+	})
+
+	form := "hit_id=beacon-2&path=/&title=Home&width=375&height=812&time_on_page=2000&device_pixel_ratio=3"
+	req := httptest.NewRequest("POST", "/api/hit", strings.NewReader(form))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2) Safari/605.1.15")
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNoContent {
+		t.Errorf("beacon status = %d, want 204", rec.Code)
+	}
+}
+
+func TestBeaconNewVisitorCookie(t *testing.T) {
+	store := testStore(t)
+
+	mux := NewCollectorMux(CollectorConfig{
+		Store:  store,
+		Sites:  newSiteRegistry(),
+		Secure: false,
+	})
+
+	body := `{"hit_id":"beacon-3","path":"/"}`
+	req := httptest.NewRequest("POST", "/api/hit", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/120")
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	// New visitor → _goal_vid cookie should be set.
+	var found bool
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == VisitorCookieName && c.Value != "" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("_goal_vid cookie not set for new visitor")
+	}
+}
+
+func TestBeaconMethodNotAllowed(t *testing.T) {
+	store := testStore(t)
+	mux := NewCollectorMux(CollectorConfig{Store: store})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/hit", nil)
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("GET /api/hit status = %d, want 405", rec.Code)
+	}
+}
+
+func TestStatsEndpoint(t *testing.T) {
+	store := testStore(t)
+
+	now := time.Now().UTC()
+	nowMs := now.UnixMilli()
+	for i := 0; i < 5; i++ {
+		store.InsertHit(Hit{
+			ID:        "stats-" + string(rune('a'+i)),
+			Path:      "/",
+			VisitorID: "v1",
+			Browser:   "Chrome",
+			OS:        "Mac",
+			Width:     1920,
+			Height:    1080,
+			CreatedAt: nowMs,
+		})
+	}
+
+	mux := NewCollectorMux(CollectorConfig{Store: store})
+
+	start := now.Add(-time.Hour).Format(time.RFC3339)
+	end := now.Add(time.Hour).Format(time.RFC3339)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/stats?start="+start+"&end="+end, nil)
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != 200 {
+		t.Fatalf("/api/stats status = %d, want 200", rec.Code)
+	}
+
+	var stats Stats
+	if err := json.Unmarshal(rec.Body.Bytes(), &stats); err != nil {
+		t.Fatalf("json decode: %v", err)
+	}
+	if stats.TotalHits != 5 {
+		t.Errorf("TotalHits = %d, want 5", stats.TotalHits)
+	}
+}
+
+func TestStatsEndpointDefaultRange(t *testing.T) {
+	store := testStore(t)
+
+	mux := NewCollectorMux(CollectorConfig{Store: store})
+
+	// No start/end → defaults to last 7 days.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/stats", nil)
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != 200 {
+		t.Errorf("/api/stats (default) status = %d, want 200", rec.Code)
+	}
+}
+
+func TestTimeseriesEndpoint(t *testing.T) {
+	store := testStore(t)
+
+	now := time.Now().UTC()
+	for i := 0; i < 3; i++ {
+		store.InsertHit(Hit{
+			ID:        "ts-" + string(rune('a'+i)),
+			Path:      "/",
+			VisitorID: "v1",
+			CreatedAt: now.UnixMilli(),
+		})
+	}
+
+	mux := NewCollectorMux(CollectorConfig{Store: store})
+
+	start := now.Add(-time.Hour).Format(time.RFC3339)
+	end := now.Add(time.Hour).Format(time.RFC3339)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/timeseries?start="+start+"&end="+end, nil)
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != 200 {
+		t.Fatalf("/api/timeseries status = %d, want 200", rec.Code)
+	}
+
+	var ts TimeseriesResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &ts); err != nil {
+		t.Fatalf("json decode: %v", err)
+	}
+	if len(ts.Points) == 0 {
+		t.Error("expected at least 1 timeseries point")
+	}
+	// Range <= 36h → hourly buckets.
+	if ts.Bucket != "hour" {
+		t.Errorf("bucket = %q, want hour (range <= 36h)", ts.Bucket)
+	}
+}
+
+func TestTimeseriesDailyForLongRange(t *testing.T) {
+	store := testStore(t)
+	mux := NewCollectorMux(CollectorConfig{Store: store})
+
+	// 7-day range → daily buckets.
+	now := time.Now().UTC()
+	start := now.Add(-7 * 24 * time.Hour).Format(time.RFC3339)
+	end := now.Format(time.RFC3339)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/timeseries?start="+start+"&end="+end, nil)
+	mux.ServeHTTP(rec, req)
+
+	var ts TimeseriesResponse
+	json.Unmarshal(rec.Body.Bytes(), &ts)
+	if ts.Bucket != "day" {
+		t.Errorf("bucket = %q, want day (range > 36h)", ts.Bucket)
+	}
+}
+
+func TestTimeseriesMethodNotAllowed(t *testing.T) {
+	store := testStore(t)
+	mux := NewCollectorMux(CollectorConfig{Store: store})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/timeseries", nil)
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST /api/timeseries status = %d, want 405", rec.Code)
+	}
+}
+
+func TestRateLimiter(t *testing.T) {
+	rl := newRateLimiter(1, 3) // 1 req/s, burst 3
+
+	// First 3 should pass (burst).
+	for i := 0; i < 3; i++ {
+		if !rl.allow("1.2.3.4") {
+			t.Errorf("request %d: expected allow (burst)", i)
+		}
+	}
+
+	// 4th should be blocked (burst exhausted).
+	if rl.allow("1.2.3.4") {
+		t.Error("request 4: expected block (burst exhausted)")
+	}
+
+	// Different IP should still be allowed.
+	if !rl.allow("5.6.7.8") {
+		t.Error("different IP: expected allow")
+	}
+}
+
+func TestRateLimiterRefill(t *testing.T) {
+	rl := newRateLimiter(100, 2) // 100 req/s, burst 2
+
+	// Exhaust burst.
+	rl.allow("9.9.9.9")
+	rl.allow("9.9.9.9")
+	if rl.allow("9.9.9.9") {
+		t.Error("expected block after exhausting burst")
+	}
+
+	// Wait for refill.
+	time.Sleep(50 * time.Millisecond)
+
+	// Should be refilled (100 req/s × 0.05s = 5 tokens).
+	if !rl.allow("9.9.9.9") {
+		t.Error("expected allow after refill")
+	}
+}
+
+func TestParseBeaconForm(t *testing.T) {
+	form := url.Values{
+		"hit_id":             {"abc123"},
+		"title":              {"My Page"},
+		"time_on_page":       {"42000"},
+		"width":              {"1920"},
+		"height":             {"1080"},
+		"device_pixel_ratio": {"2"},
+		"path":               {"/blog/post"},
+		"query":              {"ref=newsletter"},
+	}
+
+	p := parseBeaconForm(form)
+	if p.HitID != "abc123" || p.Title != "My Page" || p.TimeOnPage != 42000 ||
+		p.Width != 1920 || p.Height != 1080 || p.DevicePixelRatio != 2 ||
+		p.Path != "/blog/post" || p.Query != "ref=newsletter" {
+		t.Errorf("parseBeaconForm mismatch: %+v", p)
+	}
+}
+
+func TestNewVisitorID(t *testing.T) {
+	id1 := NewVisitorID()
+	id2 := NewVisitorID()
+	if id1 == "" || len(id1) != 32 {
+		t.Errorf("NewVisitorID = %q (len %d), want 32-char hex", id1, len(id1))
+	}
+	if id1 == id2 {
+		t.Error("NewVisitorID returned duplicate IDs")
+	}
+}

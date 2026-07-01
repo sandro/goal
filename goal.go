@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sandro/go-sqlite-lite/sqx"
@@ -46,6 +47,10 @@ var ctxCancel context.CancelFunc
 var hourDuration = time.Second * 60 * 60
 var dayDuration = hourDuration * 24
 
+// wg tracks the background goroutines (poll, summarizeJob) so Stop can wait
+// for the final flush to complete before returning.
+var wg sync.WaitGroup
+
 func Start(config ...Configuration) {
 	if started {
 		return
@@ -59,6 +64,7 @@ func Start(config ...Configuration) {
 	updateHitQueue = make(chan Hit, Config.HitBufferSize)
 	pool = sqx.NewDBPool("file:"+Config.DBPath, 5)
 	migrate()
+	wg.Add(2)
 	go poll(ctx)
 	go summarizeJob(ctx)
 	started = true
@@ -72,6 +78,7 @@ func Stop() {
 		return
 	}
 	ctxCancel()
+	wg.Wait() // wait for poll + summarizeJob to finish (final flush)
 	started = false
 }
 
@@ -89,6 +96,7 @@ func migrate() {
 }
 
 func poll(pctx context.Context) {
+	defer wg.Done()
 	ticker := time.NewTicker(Config.PersistInterval)
 	defer ticker.Stop()
 	for {
@@ -304,6 +312,7 @@ func SqxSelect(dest interface{}, sql string, args ...interface{}) error {
 }
 
 func summarizeJob(sctx context.Context) {
+	defer wg.Done()
 	now := time.Now().UTC()
 	tomorrow := now.AddDate(0, 0, 1).Truncate(dayDuration)
 	SummarizeTables(tomorrow.Add(-dayDuration))
