@@ -301,3 +301,76 @@ func TestNewVisitorID(t *testing.T) {
 		t.Error("NewVisitorID returned duplicate IDs")
 	}
 }
+
+// TestMiddlewareBeaconCookieFlow verifies the end-to-end contract that goal.js
+// relies on: the middleware sets the _goal_hit cookie, the beacon endpoint
+// receives a hit with that hit_id, and a subsequent UpdateHit merges the
+// browser-side data into the original server-side hit.
+func TestMiddlewareBeaconCookieFlow(t *testing.T) {
+	store := testStore(t)
+
+	// Step 1: middleware sets the _goal_hit cookie (simulating a page load
+	// through GoalMiddleware).
+	mwHandler := GoalMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	}))
+	mwRec := httptest.NewRecorder()
+	mwReq := httptest.NewRequest("GET", "/blog/post", nil)
+	mwReq.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/120.0.0.0")
+	mwHandler.ServeHTTP(mwRec, mwReq)
+
+	// Extract the hit_id from the cookie.
+	var hitID string
+	for _, c := range mwRec.Result().Cookies() {
+		if c.Name == "_goal_hit" {
+			hitID = c.Value
+		}
+	}
+	if hitID == "" {
+		t.Fatal("middleware did not set _goal_hit cookie")
+	}
+
+	// Step 2: the JS beacon POSTs to /api/hit with the hit_id + browser data.
+	// Simulate the cookie being sent back (goal.js reads document.cookie).
+	collectorMux := NewCollectorMux(CollectorConfig{
+		Store:  store,
+		Sites:  newSiteRegistry(),
+		Secure: false,
+	})
+	beaconBody := "hit_id=" + hitID + "&title=My+Blog+Post&time_on_page=25000&width=1920&height=1080&device_pixel_ratio=2&path=/blog/post"
+	beaconReq := httptest.NewRequest("POST", "/api/hit", strings.NewReader(beaconBody))
+	beaconReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	beaconReq.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/120.0.0.0")
+	beaconReq.AddCookie(&http.Cookie{Name: "_goal_hit", Value: hitID})
+
+	beaconRec := httptest.NewRecorder()
+	collectorMux.ServeHTTP(beaconRec, beaconReq)
+	if beaconRec.Code != http.StatusNoContent {
+		t.Fatalf("beacon POST status = %d, want 204", beaconRec.Code)
+	}
+
+	// Step 3: verify the hit was stored with both server-side and browser-side data.
+	stats, err := store.QueryStats(time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("QueryStats: %v", err)
+	}
+	if stats.TotalHits != 1 {
+		t.Fatalf("TotalHits = %d, want 1 (beacon hit not stored)", stats.TotalHits)
+	}
+	// ByPath comes from hits_summary (aggregated), so run Summarize to verify
+	// the full pipeline: raw hit → summary table → ByPath.
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	if err := store.Summarize(today); err != nil {
+		t.Fatalf("Summarize: %v", err)
+	}
+	stats2, err := store.QueryStats(today, today.Add(24*time.Hour))
+	if err != nil {
+		t.Fatalf("QueryStats after summarize: %v", err)
+	}
+	if len(stats2.ByPath) == 0 {
+		t.Fatal("ByPath still empty after Summarize — path not stored in raw hits")
+	}
+	if stats2.ByPath[0].Path != "/blog/post" {
+		t.Errorf("ByPath[0].Path = %q, want /blog/post", stats2.ByPath[0].Path)
+	}
+}
