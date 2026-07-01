@@ -116,7 +116,7 @@ func TestQueryStats(t *testing.T) {
 
 	start := now.Add(-time.Hour)
 	end := now.Add(time.Hour)
-	stats, err := store.QueryStats(start, end)
+	stats, err := store.QueryStats(start, end, "")
 	if err != nil {
 		t.Fatalf("QueryStats: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestQueryStatsBounceRate(t *testing.T) {
 		})
 	}
 
-	stats, _ := store.QueryStats(now.Add(-time.Hour), now.Add(time.Hour))
+	stats, _ := store.QueryStats(now.Add(-time.Hour), now.Add(time.Hour), "")
 	// 1 bounce / 3 unique visitors = 33.33%
 	if stats.BounceRate < 33 || stats.BounceRate > 34 {
 		t.Errorf("BounceRate = %.2f, want ~33.33", stats.BounceRate)
@@ -190,7 +190,7 @@ func TestQueryTimeseries(t *testing.T) {
 	// Daily bucket for a 7-day range.
 	start := now.Add(-7 * 24 * time.Hour)
 	end := now.Add(time.Hour)
-	points, err := store.QueryTimeseries(start, end, "day")
+	points, err := store.QueryTimeseries(start, end, "day", "")
 	if err != nil {
 		t.Fatalf("QueryTimeseries day: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestQueryTimeseries(t *testing.T) {
 	}
 
 	// Hourly bucket for a 24h range.
-	points, err = store.QueryTimeseries(now.Add(-24*time.Hour), now.Add(time.Hour), "hour")
+	points, err = store.QueryTimeseries(now.Add(-24*time.Hour), now.Add(time.Hour), "hour", "")
 	if err != nil {
 		t.Fatalf("QueryTimeseries hour: %v", err)
 	}
@@ -242,7 +242,7 @@ func TestSummarizeIdempotency(t *testing.T) {
 	}
 
 	// Query stats from summary tables.
-	stats1, err := store.QueryStats(today, today.Add(24*time.Hour))
+	stats1, err := store.QueryStats(today, today.Add(24*time.Hour), "")
 	if err != nil {
 		t.Fatalf("QueryStats (1st): %v", err)
 	}
@@ -252,7 +252,7 @@ func TestSummarizeIdempotency(t *testing.T) {
 		t.Fatalf("Summarize (2nd): %v", err)
 	}
 
-	stats2, err := store.QueryStats(today, today.Add(24*time.Hour))
+	stats2, err := store.QueryStats(today, today.Add(24*time.Hour), "")
 	if err != nil {
 		t.Fatalf("QueryStats (2nd): %v", err)
 	}
@@ -274,5 +274,116 @@ func TestSummarizeIdempotency(t *testing.T) {
 	}
 	if browserCount1 != browserCount2 {
 		t.Errorf("browser count changed: %d → %d (not idempotent)", browserCount1, browserCount2)
+	}
+}
+
+func TestQueryStatsPathFilter(t *testing.T) {
+	store := testStore(t)
+
+	now := time.Now().UTC()
+	nowMs := now.UnixMilli()
+
+	// 6 hits on /about, 4 hits on /blog, different browsers per path.
+	for i := 0; i < 6; i++ {
+		store.InsertHit(Hit{
+			ID:        fmt.Sprintf("about-%d", i),
+			Path:      "/about",
+			VisitorID: fmt.Sprintf("va-%d", i),
+			Browser:   "Firefox",
+			OS:        "Linux",
+			Width:     375, Height: 812, // Mobile
+			CreatedAt: nowMs,
+		})
+	}
+	for i := 0; i < 4; i++ {
+		store.InsertHit(Hit{
+			ID:        fmt.Sprintf("blog-%d", i),
+			Path:      "/blog",
+			VisitorID: fmt.Sprintf("vb-%d", i),
+			Browser:   "Chrome",
+			OS:        "Mac",
+			Width:     1920, Height: 1080, // Desktop
+			CreatedAt: nowMs,
+		})
+	}
+
+	// No filter: all 10 hits.
+	all, err := store.QueryStats(now.Add(-time.Hour), now.Add(time.Hour), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all.TotalHits != 10 {
+		t.Errorf("unfiltered TotalHits = %d, want 10", all.TotalHits)
+	}
+
+	// Filter to /about: 6 hits, all Firefox, all Mobile.
+	about, err := store.QueryStats(now.Add(-time.Hour), now.Add(time.Hour), "/about")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if about.TotalHits != 6 {
+		t.Errorf("/about TotalHits = %d, want 6", about.TotalHits)
+	}
+	if about.UniqueVisitors != 6 {
+		t.Errorf("/about UniqueVisitors = %d, want 6", about.UniqueVisitors)
+	}
+	// In drill-down mode, ByPath is skipped.
+	if len(about.ByPath) != 0 {
+		t.Errorf("/about ByPath len = %d, want 0 (skipped in drill-down)", len(about.ByPath))
+	}
+	// Browser breakdown computed from raw hits.
+	var firefoxCount int64
+	for _, nc := range about.NamedCounts["browser"] {
+		if nc.Name == "Firefox" {
+			firefoxCount = nc.Num
+		}
+	}
+	if firefoxCount != 6 {
+		t.Errorf("/about browser[Firefox] = %d, want 6", firefoxCount)
+	}
+	// Device: all Mobile (width=375).
+	if about.DeviceBreakdown["Mobile"] != 6 {
+		t.Errorf("/about DeviceBreakdown[Mobile] = %d, want 6", about.DeviceBreakdown["Mobile"])
+	}
+}
+
+func TestQueryTimeseriesPathFilter(t *testing.T) {
+	store := testStore(t)
+
+	now := time.Now().UTC()
+	nowMs := now.UnixMilli()
+
+	// 3 hits on /a, 2 hits on /b, all in the same hour.
+	for i := 0; i < 3; i++ {
+		store.InsertHit(Hit{ID: fmt.Sprintf("a-%d", i), Path: "/a", CreatedAt: nowMs})
+	}
+	for i := 0; i < 2; i++ {
+		store.InsertHit(Hit{ID: fmt.Sprintf("b-%d", i), Path: "/b", CreatedAt: nowMs})
+	}
+
+	// No filter: 5 total.
+	points, err := store.QueryTimeseries(now.Add(-time.Hour), now.Add(time.Hour), "hour", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var total int64
+	for _, p := range points {
+		total += p.Hits
+	}
+	if total != 5 {
+		t.Errorf("unfiltered total = %d, want 5", total)
+	}
+
+	// Filter to /a: 3.
+	points, err = store.QueryTimeseries(now.Add(-time.Hour), now.Add(time.Hour), "hour", "/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	total = 0
+	for _, p := range points {
+		total += p.Hits
+	}
+	if total != 3 {
+		t.Errorf("/a filtered total = %d, want 3", total)
 	}
 }

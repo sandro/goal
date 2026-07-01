@@ -20,12 +20,12 @@ type Store interface {
 	// Summarize rolls up raw hits for a given date into hits_summary and
 	// named_counts. Idempotent: clears existing rows for the date first.
 	Summarize(date time.Time) error
-	// QueryStats retrieves aggregated statistics for a date range. The
-	// concrete result shape is defined by the SQLite implementation; the
-	// Postgres implementation will match it.
-	QueryStats(start, end time.Time) (*Stats, error)
-	// QueryTimeseries returns hit counts bucketed by hour or day.
-	QueryTimeseries(start, end time.Time, bucket string) ([]TimeseriesPoint, error)
+	// QueryStats retrieves aggregated statistics for a date range. If path is
+	// non-empty, results are filtered to that path only (per-page drill-down).
+	QueryStats(start, end time.Time, path string) (*Stats, error)
+	// QueryTimeseries returns hit counts bucketed by hour or day. If path is
+	// non-empty, results are filtered to that path only.
+	QueryTimeseries(start, end time.Time, bucket, path string) ([]TimeseriesPoint, error)
 	// Close releases underlying resources.
 	Close() error
 }
@@ -173,16 +173,22 @@ func (s *SQLiteStore) Summarize(date time.Time) error {
 	return err
 }
 
-func (s *SQLiteStore) QueryStats(start, end time.Time) (*Stats, error) {
+func (s *SQLiteStore) QueryStats(start, end time.Time, path string) (*Stats, error) {
 	startMs := start.UnixMilli()
 	endMs := end.UnixMilli()
 	startUnix := start.Unix()
 	endUnix := end.Unix()
 
+	// pathFilter is added to raw-hits queries when filtering to a single path.
+	pathFilter := ""
+	pathArg := []interface{}{}
+	if path != "" {
+		pathFilter = " AND path = ?"
+		pathArg = []interface{}{path}
+	}
+
 	var stats Stats
 
-	// Scalar count queries: sqx.Get expects a struct dest, so use a
-	// single-field wrapper.
 	type countRow struct {
 		Num int64 `db:"num"`
 	}
@@ -191,24 +197,24 @@ func (s *SQLiteStore) QueryStats(start, end time.Time) (*Stats, error) {
 	{
 		var c countRow
 		err = s.pool.Get(&c,
-			`SELECT count(*) as num FROM hits WHERE created_at >= ? AND created_at < ?`,
-			startMs, endMs)
+			`SELECT count(*) as num FROM hits WHERE created_at >= ? AND created_at < ?`+pathFilter,
+			append([]interface{}{startMs, endMs}, pathArg...)...)
 		if err != nil {
 			return nil, err
 		}
 		stats.TotalHits = c.Num
 		var u countRow
 		err = s.pool.Get(&u,
-			`SELECT count(DISTINCT visitor_id) as num FROM hits WHERE created_at >= ? AND created_at < ? AND visitor_id != ''`,
-			startMs, endMs)
+			`SELECT count(DISTINCT visitor_id) as num FROM hits WHERE created_at >= ? AND created_at < ? AND visitor_id != ''`+pathFilter,
+			append([]interface{}{startMs, endMs}, pathArg...)...)
 		if err != nil {
 			return nil, err
 		}
 		stats.UniqueVisitors = u.Num
 		var b countRow
 		err = s.pool.Get(&b,
-			`SELECT count(*) as num FROM hits WHERE created_at >= ? AND created_at < ? AND is_bot = 1`,
-			startMs, endMs)
+			`SELECT count(*) as num FROM hits WHERE created_at >= ? AND created_at < ? AND is_bot = 1`+pathFilter,
+			append([]interface{}{startMs, endMs}, pathArg...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -220,8 +226,8 @@ func (s *SQLiteStore) QueryStats(start, end time.Time) (*Stats, error) {
 		var t countRow
 		err = s.pool.Get(&t,
 			`SELECT cast(avg(time_on_page) as int) as num FROM hits
-			 WHERE created_at >= ? AND created_at < ? AND time_on_page > 0`,
-			startMs, endMs)
+			 WHERE created_at >= ? AND created_at < ? AND time_on_page > 0`+pathFilter,
+			append([]interface{}{startMs, endMs}, pathArg...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -234,9 +240,9 @@ func (s *SQLiteStore) QueryStats(start, end time.Time) (*Stats, error) {
 		err = s.pool.Get(&bounces,
 			`SELECT count(*) as num FROM (
 				SELECT visitor_id, count(*) as c FROM hits
-				WHERE created_at >= ? AND created_at < ? AND visitor_id != ''
+				WHERE created_at >= ? AND created_at < ? AND visitor_id != ''`+pathFilter+`
 				GROUP BY visitor_id HAVING c = 1
-			)`, startMs, endMs)
+			)`, append([]interface{}{startMs, endMs}, pathArg...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -261,8 +267,8 @@ func (s *SQLiteStore) QueryStats(start, end time.Time) (*Stats, error) {
 				END as device,
 				count(*) as num
 			 FROM hits
-			 WHERE created_at >= ? AND created_at < ?
-			 GROUP BY device`, startMs, endMs)
+			 WHERE created_at >= ? AND created_at < ?`+pathFilter+`
+			 GROUP BY device`, append([]interface{}{startMs, endMs}, pathArg...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -272,49 +278,99 @@ func (s *SQLiteStore) QueryStats(start, end time.Time) (*Stats, error) {
 		}
 	}
 
-	// Top paths from hits_summary (aggregated, fast).
-	err = s.pool.Select(&stats.ByPath,
-		`SELECT path, title, sum(num) as num FROM hits_summary
-		 WHERE date >= ? AND date < ? GROUP BY path, title ORDER BY num DESC LIMIT 50`,
-		startUnix, endUnix)
-	if err != nil {
-		return nil, err
+	// Top paths from hits_summary (aggregated, fast). Skipped in drill-down mode.
+	if path == "" {
+		err = s.pool.Select(&stats.ByPath,
+			`SELECT path, title, sum(num) as num FROM hits_summary
+			 WHERE date >= ? AND date < ? GROUP BY path, title ORDER BY num DESC LIMIT 50`,
+			startUnix, endUnix)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	// Named counts (referer/browser/os/viewport) for the range.
-	var named []struct {
-		Type string `db:"type"`
-		Name string `db:"name"`
-		Num  int64  `db:"num"`
-	}
-	err = s.pool.Select(&named,
-		`SELECT type, name, sum(num) as num FROM named_counts
-		 WHERE date >= ? AND date < ? GROUP BY type, name ORDER BY type, num DESC`,
-		startUnix, endUnix)
-	if err != nil {
-		return nil, err
-	}
+	// Named counts. When not filtering by path, use the pre-aggregated
+	// named_counts summary table. In drill-down mode (path != ""), compute
+	// breakdowns from raw hits filtered by path.
 	stats.NamedCounts = make(map[string][]NamedCount)
-	for _, n := range named {
-		stats.NamedCounts[n.Type] = append(stats.NamedCounts[n.Type], NamedCount{
-			Type: n.Type, Name: n.Name, Num: n.Num,
-		})
+	if path == "" {
+		var named []struct {
+			Type string `db:"type"`
+			Name string `db:"name"`
+			Num  int64  `db:"num"`
+		}
+		err = s.pool.Select(&named,
+			`SELECT type, name, sum(num) as num FROM named_counts
+			 WHERE date >= ? AND date < ? GROUP BY type, name ORDER BY type, num DESC`,
+			startUnix, endUnix)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range named {
+			stats.NamedCounts[n.Type] = append(stats.NamedCounts[n.Type], NamedCount{
+				Type: n.Type, Name: n.Name, Num: n.Num,
+			})
+		}
+	} else {
+		for _, col := range []string{"browser", "os", "referer"} {
+			var rows []struct {
+				Name string `db:"name"`
+				Num  int64  `db:"num"`
+			}
+			err = s.pool.Select(&rows,
+				`SELECT `+col+` as name, count(*) as num FROM hits
+				 WHERE created_at >= ? AND created_at < ?`+pathFilter+` AND `+col+` != ''
+				 GROUP BY `+col+` ORDER BY num DESC LIMIT 20`,
+				append([]interface{}{startMs, endMs}, pathArg...)...)
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range rows {
+				stats.NamedCounts[col] = append(stats.NamedCounts[col], NamedCount{
+					Type: col, Name: r.Name, Num: r.Num,
+				})
+			}
+		}
+		var wxh []struct {
+			Name string `db:"name"`
+			Num  int64  `db:"num"`
+		}
+		err = s.pool.Select(&wxh,
+			`SELECT width || 'x' || height as name, count(*) as num FROM hits
+			 WHERE created_at >= ? AND created_at < ?`+pathFilter+` AND width IS NOT NULL AND height IS NOT NULL
+			 GROUP BY width || 'x' || height ORDER BY num DESC LIMIT 20`,
+			append([]interface{}{startMs, endMs}, pathArg...)...)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range wxh {
+			stats.NamedCounts["WxH"] = append(stats.NamedCounts["WxH"], NamedCount{
+				Type: "WxH", Name: r.Name, Num: r.Num,
+			})
+		}
 	}
 
 	return &stats, nil
 }
 
-func (s *SQLiteStore) QueryTimeseries(start, end time.Time, bucket string) ([]TimeseriesPoint, error) {
+func (s *SQLiteStore) QueryTimeseries(start, end time.Time, bucket, path string) ([]TimeseriesPoint, error) {
 	startMs := start.UnixMilli()
 	endMs := end.UnixMilli()
 
 	var divisorMs int64
 	if bucket == "hour" {
-		divisorMs = 3600000 // ms per hour
+		divisorMs = 3600000
 	} else {
-		divisorMs = 86400000 // ms per day
+		divisorMs = 86400000
 	}
 	bucketSecs := divisorMs / 1000
+
+	pathFilter := ""
+	args := []interface{}{divisorMs, bucketSecs, startMs, endMs}
+	if path != "" {
+		pathFilter = " AND path = ?"
+		args = append(args, path)
+	}
 
 	var rows []struct {
 		Bucket int64 `db:"bucket"`
@@ -323,9 +379,9 @@ func (s *SQLiteStore) QueryTimeseries(start, end time.Time, bucket string) ([]Ti
 	err := s.pool.Select(&rows,
 		`SELECT (created_at / ?) * ? as bucket, count(*) as hits
 		 FROM hits
-		 WHERE created_at >= ? AND created_at < ?
+		 WHERE created_at >= ? AND created_at < ?`+pathFilter+`
 		 GROUP BY bucket ORDER BY bucket`,
-		divisorMs, bucketSecs, startMs, endMs)
+		args...)
 	if err != nil {
 		return nil, err
 	}

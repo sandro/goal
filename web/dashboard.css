@@ -97,6 +97,10 @@ h2 { font-size: 1.1rem; margin: 0 0 0.75rem; }
 /* Wrap utility for range buttons */
 .wrap { flex-wrap: wrap; }
 
+/* Clickable top-path rows */
+.top-path-row { cursor: pointer; transition: background 0.15s; }
+.top-path-row:hover { background: var(--grit-hover, #e8f0ff) !important; }
+
 /* Dark mode tweaks */
 .dark .table-striped tr:nth-child(even) { background: rgba(255,255,255,0.03); }
 .dark .bar-wrap { background: rgba(255,255,255,0.1); }

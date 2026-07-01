@@ -275,7 +275,9 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 			}
 		}
 
-		stats, err := cfg.Store.QueryStats(start, end)
+		path := r.URL.Query().Get("path")
+
+		stats, err := cfg.Store.QueryStats(start, end, path)
 		if err != nil {
 			log.Println("goal: stats query error:", err)
 			http.Error(w, "stats query failed", http.StatusInternalServerError)
@@ -320,7 +322,9 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 			bucket = "hour"
 		}
 
-		points, err := cfg.Store.QueryTimeseries(start, end, bucket)
+		path := r.URL.Query().Get("path")
+
+		points, err := cfg.Store.QueryTimeseries(start, end, bucket, path)
 		if err != nil {
 			log.Println("goal: timeseries query error:", err)
 			http.Error(w, "timeseries query failed", http.StatusInternalServerError)

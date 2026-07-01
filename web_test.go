@@ -32,7 +32,7 @@ func TestBeaconPostJSON(t *testing.T) {
 	}
 
 	// Verify the hit was stored.
-	stats, err := store.QueryStats(time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	stats, err := store.QueryStats(time.Now().Add(-time.Hour), time.Now().Add(time.Hour), "")
 	if err != nil {
 		t.Fatalf("QueryStats: %v", err)
 	}
@@ -350,7 +350,7 @@ func TestMiddlewareBeaconCookieFlow(t *testing.T) {
 	}
 
 	// Step 3: verify the hit was stored with both server-side and browser-side data.
-	stats, err := store.QueryStats(time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	stats, err := store.QueryStats(time.Now().Add(-time.Hour), time.Now().Add(time.Hour), "")
 	if err != nil {
 		t.Fatalf("QueryStats: %v", err)
 	}
@@ -363,7 +363,7 @@ func TestMiddlewareBeaconCookieFlow(t *testing.T) {
 	if err := store.Summarize(today); err != nil {
 		t.Fatalf("Summarize: %v", err)
 	}
-	stats2, err := store.QueryStats(today, today.Add(24*time.Hour))
+	stats2, err := store.QueryStats(today, today.Add(24*time.Hour), "")
 	if err != nil {
 		t.Fatalf("QueryStats after summarize: %v", err)
 	}

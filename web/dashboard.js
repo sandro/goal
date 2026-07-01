@@ -11,6 +11,7 @@ const statsStore = new Store({
   customStart: '',     // yyyy-mm-dd for custom range
   customEnd: '',
   autoRefresh: false,
+  drillPath: '',      // non-empty = per-page drill-down mode
 })
 
 const RANGES = {
@@ -50,6 +51,9 @@ async function fetchStats() {
     start: start.toISOString(),
     end: end.toISOString(),
   })
+  if (statsStore.state.drillPath) {
+    qs.set('path', statsStore.state.drillPath)
+  }
 
   statsStore.set({ loading: true, error: null })
 
@@ -66,6 +70,16 @@ async function fetchStats() {
   } catch (err) {
     statsStore.set({ loading: false, error: err.message })
   }
+}
+
+function drillDown(path) {
+  statsStore.set({ drillPath: path })
+  fetchStats()
+}
+
+function drillBack() {
+  statsStore.set({ drillPath: '' })
+  fetchStats()
 }
 
 function setAutoRefresh(on) {
@@ -275,10 +289,11 @@ TimeseriesChart.define()
 
 class TopPaths extends CoupElement {
   static tag = 'top-paths'
-  static subscribe = { statsStore: ['loading', 'stats'] }
+  static subscribe = { statsStore: ['loading', 'stats', 'drillPath'] }
 
   template() {
-    const { loading, stats } = statsStore.state
+    const { loading, stats, drillPath } = statsStore.state
+    if (drillPath) return html`` // hidden in drill-down mode
     if (loading || !stats) return html``
     const paths = stats.ByPath || []
     if (!paths.length) return html`<p class="muted">No pages recorded.</p>`
@@ -290,7 +305,7 @@ class TopPaths extends CoupElement {
         </thead>
         <tbody>
           ${repeat(paths, (p) => p.Path + p.Title, (p) => html`
-            <tr>
+            <tr class="top-path-row" @click=${() => drillDown(p.Path)}>
               <td class="mono">${p.Path}</td>
               <td>${p.Title || '—'}</td>
               <td class="num">${p.Num.toLocaleString()}</td>
@@ -302,6 +317,60 @@ class TopPaths extends CoupElement {
   }
 }
 TopPaths.define()
+
+// --- Path detail (drill-down) view ---
+
+// Shows per-page stats: time-series chart, summary cards, and breakdowns
+// for a single path. The SummaryRow, TimeseriesChart, BreakdownPanel, and
+// DevicePanel components all read from the same statsStore, so they
+// automatically render path-filtered data when drillPath is set.
+class PathDetail extends CoupElement {
+  static tag = 'path-detail'
+  static subscribe = { statsStore: ['drillPath', 'loading', 'stats'] }
+
+  template() {
+    const { drillPath, stats } = statsStore.state
+    if (!drillPath) return html``
+
+    // Find the title for this path from stats.ByPath — but ByPath is skipped
+    // in drill-down mode, so derive from NamedCounts or just show the path.
+    let title = ''
+    if (stats && stats.NamedCounts) {
+      // Title isn't in NamedCounts; just show the path.
+    }
+    title = title || drillPath
+
+    return html`
+      <div class="col gap-lg">
+        <div class="row between wrap">
+          <div>
+            <h2>${title}</h2>
+            <p class="muted text-sm">Per-page breakdown</p>
+          </div>
+          <button class="btn btn-sm btn-ghost" @click=${() => drillBack()}>
+            ← Back to overview
+          </button>
+        </div>
+
+        <summary-row></summary-row>
+        <timeseries-chart></timeseries-chart>
+
+        <section class="grid grid-2 gap-lg">
+          <breakdown-panel type="browser" title="Browsers"></breakdown-panel>
+          <breakdown-panel type="os" title="Operating Systems"></breakdown-panel>
+        </section>
+        <section class="grid grid-2 gap-lg">
+          <breakdown-panel type="referer" title="Referers"></breakdown-panel>
+          <device-panel></device-panel>
+        </section>
+        <section>
+          <breakdown-panel type="WxH" title="Screen Sizes"></breakdown-panel>
+        </section>
+      </div>
+    `
+  }
+}
+PathDetail.define()
 
 // --- Breakdown panel (for referer/browser/os/viewport) ---
 
@@ -379,7 +448,7 @@ DevicePanel.define()
 
 class GoalDashboard extends CoupElement {
   static tag = 'goal-dashboard'
-  static subscribe = { statsStore: ['loading', 'error'] }
+  static subscribe = { statsStore: ['loading', 'error', 'drillPath'] }
 
   connected() {
     fetchStats()
@@ -399,28 +468,31 @@ class GoalDashboard extends CoupElement {
 
         <custom-range-picker></custom-range-picker>
 
-        <summary-row></summary-row>
+        <path-detail></path-detail>
 
-        <timeseries-chart></timeseries-chart>
+        ${statsStore.state.drillPath === '' ? html`
+          <summary-row></summary-row>
+          <timeseries-chart></timeseries-chart>
 
-        <section>
-          <h2>Top Pages</h2>
-          <top-paths></top-paths>
-        </section>
+          <section>
+            <h2>Top Pages</h2>
+            <top-paths></top-paths>
+          </section>
 
-        <section class="grid grid-2 gap-lg">
-          <breakdown-panel type="browser" title="Browsers"></breakdown-panel>
-          <breakdown-panel type="os" title="Operating Systems"></breakdown-panel>
-        </section>
+          <section class="grid grid-2 gap-lg">
+            <breakdown-panel type="browser" title="Browsers"></breakdown-panel>
+            <breakdown-panel type="os" title="Operating Systems"></breakdown-panel>
+          </section>
 
-        <section class="grid grid-2 gap-lg">
-          <breakdown-panel type="referer" title="Referers"></breakdown-panel>
-          <device-panel></device-panel>
-        </section>
+          <section class="grid grid-2 gap-lg">
+            <breakdown-panel type="referer" title="Referers"></breakdown-panel>
+            <device-panel></device-panel>
+          </section>
 
-        <section>
-          <breakdown-panel type="WxH" title="Screen Sizes"></breakdown-panel>
-        </section>
+          <section>
+            <breakdown-panel type="WxH" title="Screen Sizes"></breakdown-panel>
+          </section>
+        ` : html``}
 
         <footer class="muted text-sm">
           goal analytics — self-hosted
