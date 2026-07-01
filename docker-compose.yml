@@ -1,0 +1,16 @@
+services:
+  goal:
+    build: .
+    # Or use a pre-built image:
+    # image: ghcr.io/sandro/goal:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      # Persist the SQLite database across container restarts.
+      - goal-data:/data
+    # Flags are set via CMD in the Dockerfile; override here if needed.
+    # command: ["goal", "-addr=:8080", "-db=/data/goal.sqlite3", "-secure"]
+    restart: unless-stopped
+
+volumes:
+  goal-data:

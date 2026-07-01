@@ -1,1 +1,16 @@
+# Build artifacts
+goal
+goal.sqlite3
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
