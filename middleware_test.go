@@ -1,6 +1,7 @@
 package goal
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -35,6 +36,39 @@ func testStart(t *testing.T) {
 func drainHits() {
 	for len(hitQueue) > 0 {
 		<-hitQueue
+	}
+}
+
+// TestFlushOnBatchThreshold verifies the "min" half of batch-or-timeout:
+// once the queue crosses half its capacity, sendHit wakes the flusher and the
+// hits land in the DB immediately, without waiting for the persist ticker
+// (which testStart sets to an hour — so only the wake can flush here).
+func TestFlushOnBatchThreshold(t *testing.T) {
+	testStart(t)
+
+	const n = 500 // exactly HitBufferSize/2, the flush threshold
+	for i := 0; i < n; i++ {
+		sendHit(hitQueue, Hit{ID: fmt.Sprintf("th-%d", i), Path: "/"})
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var c struct {
+			Num int64 `db:"num"`
+		}
+		if err := pool.Get(&c, `SELECT count(*) as num FROM hits`); err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if c.Num == n {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("threshold flush never fired: %d of %d hits in DB", c.Num, n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(hitQueue) != 0 {
+		t.Errorf("hitQueue still has %d hits after flush", len(hitQueue))
 	}
 }
 

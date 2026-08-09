@@ -53,6 +53,17 @@ var DefaultConfig = Configuration{
 var Config Configuration
 var hitQueue chan Hit
 var updateHitQueue chan Hit
+
+// flushWake is a 1-slot signal the flusher polls in addition to the persist
+// ticker: sendHit pokes it when the queue crosses the batch threshold, so a
+// burst is written immediately instead of piling up for a full interval.
+var flushWake chan struct{}
+
+// persistMu serializes flushes. The poll goroutine is the usual caller, but
+// tests (and the hosted store) may flush directly; two concurrent drains would
+// interleave transactions.
+var persistMu sync.Mutex
+
 var started = false
 var pool *slite.DBPool
 var ErrNotStarted = fmt.Errorf("goal not started. Use Start function")
@@ -76,6 +87,7 @@ func Start(config ...Configuration) error {
 	}
 	hitQueue = make(chan Hit, Config.HitBufferSize)
 	updateHitQueue = make(chan Hit, Config.HitBufferSize)
+	flushWake = make(chan struct{}, 1)
 	trustProxy = Config.TrustProxy
 	var err error
 	pool, err = slite.NewDBPool(Config.DBPath, 5)
@@ -119,6 +131,7 @@ func Stop() {
 	}
 	hitQueue = nil
 	updateHitQueue = nil
+	flushWake = nil
 	started = false
 }
 
@@ -146,11 +159,15 @@ func poll(pctx context.Context) {
 			return
 		case <-ticker.C:
 			persistHits()
+		case <-flushWake:
+			persistHits()
 		}
 	}
 }
 
 func persistHits() {
+	persistMu.Lock()
+	defer persistMu.Unlock()
 	// One transaction per flush: every queued insert and update commits in a
 	// single fsync regardless of batch size. BulkInserter still chunks at the
 	// bind limit, but all chunks share the transaction.
@@ -332,6 +349,16 @@ func Update(extra RecordExtra) error {
 // HitBufferSize bounds how much memory a burst can consume.
 func sendHit(ch chan Hit, hit Hit) {
 	ch <- hit
+	// Batch-or-timeout: when the queue is half full, wake the flusher now
+	// instead of waiting up to a full persist interval. The ticker still
+	// covers the low-traffic case (the "timeout"); this is the "min" that
+	// keeps a burst from blocking handlers.
+	if flushWake != nil && len(hitQueue)+len(updateHitQueue) >= Config.HitBufferSize/2 {
+		select {
+		case flushWake <- struct{}{}:
+		default: // a wake is already pending; the flusher will drain everything
+		}
+	}
 }
 
 func summarizeJob(sctx context.Context) {
@@ -344,14 +371,24 @@ func summarizeJob(sctx context.Context) {
 		SummarizeTables(tomorrow.Add(-time.Duration(i) * dayDuration))
 	}
 	purgeRawHits()
-	ticker := time.NewTicker(tomorrow.Sub(now))
-	defer ticker.Stop()
+
+	// The dashboard reads top pages / breakdowns from the summary tables, so
+	// the current (still-accumulating) day would show 0 until the midnight
+	// run. Re-summarize today on a short interval: idempotent, cheap at
+	// self-host scale, and bounds staleness to 10 minutes.
+	todayTicker := time.NewTicker(10 * time.Minute)
+	defer todayTicker.Stop()
+	midnight := time.NewTicker(tomorrow.Sub(now))
+	defer midnight.Stop()
 	for {
 		select {
-		case today := <-ticker.C:
-			// After the first fire (tomorrow), reset to a steady 24h interval.
-			ticker.Reset(dayDuration)
-			SummarizeTables(today.Add(-dayDuration).Truncate(dayDuration))
+		case t := <-todayTicker.C:
+			SummarizeTables(t.UTC().Truncate(dayDuration))
+		case <-midnight.C:
+			// Finalize yesterday, purge old raw hits, then settle into a
+			// steady 24h cadence (the 10-minute ticker keeps today current).
+			midnight.Reset(dayDuration)
+			SummarizeTables(time.Now().UTC().AddDate(0, 0, -1).Truncate(dayDuration))
 			purgeRawHits()
 		case <-sctx.Done():
 			return
