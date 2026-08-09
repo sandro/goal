@@ -18,7 +18,8 @@ type ServerConfig struct {
 	// behind HTTPS. Default false (dev/self-host without TLS).
 	Secure bool
 	// HitBufferSize is the channel buffer for the middleware-recorded hits.
-	// Default 10000. Hits are dropped (with a log) if the buffer fills.
+	// Default 10000. When the buffer fills, request handlers block
+	// (backpressure) until the flusher drains it — hits are never dropped.
 	HitBufferSize int
 	// PersistInterval is how often the background flusher writes buffered
 	// hits to the store. Default 2s.
@@ -28,10 +29,10 @@ type ServerConfig struct {
 // DefaultServerConfig returns sensible defaults for a self-hosted server.
 func DefaultServerConfig() ServerConfig {
 	return ServerConfig{
-		Addr:           ":8080",
-		DBPath:         "goal.sqlite3",
-		Secure:         false,
-		HitBufferSize:  10000,
+		Addr:            ":8080",
+		DBPath:          "goal.sqlite3",
+		Secure:          false,
+		HitBufferSize:   10000,
 		PersistInterval: 2 * time.Second,
 	}
 }
@@ -49,7 +50,7 @@ type Server struct {
 
 // NewServer creates a Server from the given config. It does not start
 // anything — call Start to boot.
-func NewServer(cfg ServerConfig) *Server {
+func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.Addr == "" {
 		cfg.Addr = ":8080"
 	}
@@ -63,7 +64,10 @@ func NewServer(cfg ServerConfig) *Server {
 		cfg.PersistInterval = 2 * time.Second
 	}
 
-	store := NewSQLiteStore(cfg.DBPath, 5)
+	store, err := NewSQLiteStore(cfg.DBPath, 5)
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
 	sites := newSiteRegistry() // empty: self-host accepts all beacons
 
 	return &Server{
@@ -71,7 +75,7 @@ func NewServer(cfg ServerConfig) *Server {
 		store:  store,
 		sites:  sites,
 		stopCh: make(chan struct{}),
-	}
+	}, nil
 }
 
 // Start boots the collector (Start + migrate + background flusher/summarizer)
@@ -80,12 +84,14 @@ func NewServer(cfg ServerConfig) *Server {
 func (s *Server) Start() error {
 	// Boot the collector package-level state (migrations, queues, poller,
 	// summarizer). This shares the global pool with the store.
-	Start(Configuration{
+	if err := Start(Configuration{
 		HitBufferSize:   s.cfg.HitBufferSize,
 		PersistInterval: s.cfg.PersistInterval,
 		DBPath:          s.cfg.DBPath,
 		GoalIDKey:       "hitID",
-	})
+	}); err != nil {
+		return err
+	}
 
 	// Build the collector mux (beacon + stats API + goal.js) wired to our
 	// store, and the dashboard mux, then compose them.

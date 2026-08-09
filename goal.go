@@ -10,7 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sandro/go-sqlite-lite/sqx"
+	"github.com/sandro/go-sqlite-lite/slite"
+	sliteimigrate "github.com/sandro/go-sqlite-lite/slite/imigrate"
 	"github.com/sandro/imigrate"
 	"zgo.at/isbot"
 
@@ -40,7 +41,7 @@ var Config Configuration
 var hitQueue chan Hit
 var updateHitQueue chan Hit
 var started = false
-var pool *sqx.DBPool
+var pool *slite.DBPool
 var ErrNotStarted = fmt.Errorf("goal not started. Use Start function")
 var ctx context.Context
 var ctxCancel context.CancelFunc
@@ -51,9 +52,9 @@ var dayDuration = hourDuration * 24
 // for the final flush to complete before returning.
 var wg sync.WaitGroup
 
-func Start(config ...Configuration) {
+func Start(config ...Configuration) error {
 	if started {
-		return
+		return nil
 	}
 	ctx, ctxCancel = context.WithCancel(context.Background())
 	Config = DefaultConfig
@@ -62,12 +63,30 @@ func Start(config ...Configuration) {
 	}
 	hitQueue = make(chan Hit, Config.HitBufferSize)
 	updateHitQueue = make(chan Hit, Config.HitBufferSize)
-	pool = sqx.NewDBPool("file:"+Config.DBPath, 5)
+	var err error
+	pool, err = slite.NewDBPool(Config.DBPath, 5)
+	if err != nil {
+		return fmt.Errorf("goal: open database %q: %w", Config.DBPath, err)
+	}
+	// WAL mode: one fsync per commit instead of two, and readers never block
+	// on the writer. journal_mode is persistent per database file; synchronous
+	// is per-connection, so set it on the writer (the only conn that writes).
+	err = pool.WithWriter(func(c *slite.Conn) error {
+		if _, err := c.Exec("PRAGMA journal_mode = WAL"); err != nil {
+			return err
+		}
+		_, err := c.Exec("PRAGMA synchronous = NORMAL")
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("goal: configure database: %w", err)
+	}
 	migrate()
 	wg.Add(2)
 	go poll(ctx)
 	go summarizeJob(ctx)
 	started = true
+	return nil
 }
 
 // Stop cancels the background context, which unblocks poll and summarizeJob.
@@ -83,12 +102,12 @@ func Stop() {
 }
 
 func migrate() {
-	conn := pool.CheckoutWriter()
-	defer pool.CheckinWriter(conn)
+	// sliteimigrate.NewDB adapts the pool to imigrate's Executor interface
+	// (Exec + GetVersions); migrations run on the pool's writer conn.
 	// migrationsDir embeds migrations/*.sql. Pass it directly with
 	// Dirname="migrations" so imigrate reads from the embed root + "/migrations".
 	// (Using fs.Sub + "." produces "./<file>" paths that embed.FS rejects.)
-	migrator := imigrate.NewIMigrator(conn, migrationsDir)
+	migrator := imigrate.NewIMigrator(sliteimigrate.NewDB(pool), migrationsDir)
 	migrator.Logger = imigrate.DiscardLogger
 	if err := migrator.Up(-1, 0); err != nil {
 		log.Println("goal: migration error:", err)
@@ -111,20 +130,30 @@ func poll(pctx context.Context) {
 }
 
 func persistHits() {
-	insertHits()
-	updateHits()
-}
-
-func insertHits() {
-	size := len(hitQueue)
-	if size < 1 {
+	// One transaction per flush: every queued insert and update commits in a
+	// single fsync regardless of batch size. BulkInserter still chunks at the
+	// bind limit, but all chunks share the transaction.
+	if len(hitQueue)+len(updateHitQueue) == 0 {
 		return
 	}
+	err := pool.Tx(func(c *slite.Conn) error {
+		if err := insertHits(c); err != nil {
+			return err
+		}
+		return updateHits(c)
+	})
+	if err != nil {
+		log.Println("goal: flush error:", err)
+	}
+}
 
-	conn := pool.CheckoutWriter()
-	defer pool.CheckinWriter(conn)
+func insertHits(c *slite.Conn) error {
+	size := len(hitQueue)
+	if size < 1 {
+		return nil
+	}
 
-	bulk := sqx.NewBulkInserter(
+	bulk := slite.NewBulkInserter(
 		`INSERT INTO hits (id, path, query, visitor_id, ip, referer, user_agent, browser, os, response_time, is_bot, created_at)`,
 		`ON CONFLICT(id) DO UPDATE set
 			path=excluded.path,
@@ -138,7 +167,7 @@ func insertHits() {
 			response_time=excluded.response_time,
 			is_bot=excluded.is_bot
 			`,
-		conn)
+		c)
 	for i := 0; i < size; i++ {
 		hit := <-hitQueue
 		bulk.Add(
@@ -156,42 +185,24 @@ func insertHits() {
 			time.Now().UnixMilli(),
 		)
 	}
-
-	err := bulk.Done()
-	if err != nil {
-		log.Println("INSERT ERR", err)
-	}
+	return bulk.Done()
 }
 
-func updateHits() {
+func updateHits(c *slite.Conn) error {
 	size := len(updateHitQueue)
 	if size < 1 {
-		return
+		return nil
 	}
 
-	// pool.Tx(func (conn *sqx.Conn) error {
-
-	// for i := 0; i < size; i++ {
-	// 	hit := <-updateHitQueue
-	// 	conn.UpdateValues("update hits set", map[string]any{
-	// 		"title": hit.Title,
-	// 		"time_on_page": hit.TimeOnPage,
-	// 		"width": hit.Width,
-	// 		"height": hit.Height,
-	// 		"device_pixel_ratio": hit.DevicePixelRatio,
-	// 	}, "where id=?", hit.ID)
-	// }
-	// 	return nil
-	// })
-	conn := pool.CheckoutWriter()
-	defer pool.CheckinWriter(conn)
-
+	// Collapse duplicate updates for the same hit: the browser can fire
+	// multiple beacons (title, then time_on_page), so several queued updates
+	// usually target one row.
 	compressedHits := make(map[string]Hit)
 	for i := 0; i < size; i++ {
 		hit := <-updateHitQueue
 		compressedHits[hit.ID] = hit
 	}
-	bulk := sqx.NewBulkInserter(
+	bulk := slite.NewBulkInserter(
 		`INSERT INTO hits (id, path, query, title, time_on_page, width, height, device_pixel_ratio)`,
 		`ON CONFLICT(id) DO UPDATE set
 			path=coalesce(excluded.path, path),
@@ -202,7 +213,7 @@ func updateHits() {
 			height=coalesce(excluded.height, height),
 			device_pixel_ratio=coalesce(excluded.device_pixel_ratio, device_pixel_ratio)
 			`,
-		conn)
+		c)
 	for _, hit := range compressedHits {
 		bulk.Add(
 			hit.ID,
@@ -215,10 +226,7 @@ func updateHits() {
 			hit.DevicePixelRatio,
 		)
 	}
-	err := bulk.Done()
-	if err != nil {
-		log.Println("UPDATE  ERR", err)
-	}
+	return bulk.Done()
 }
 
 type RecordExtra struct {
@@ -300,11 +308,10 @@ func Update(extra RecordExtra) error {
 // rather than stalling the response. Callers that must not lose data should
 // size HitBufferSize for their peak rate.
 func sendHit(ch chan Hit, hit Hit) {
-	select {
-	case ch <- hit:
-	default:
-		log.Println("goal: hit buffer full, dropping hit", hit.ID)
-	}
+	// Blocking send: when the buffer is full the caller waits for the flusher
+	// to drain rather than silently dropping analytics data. The buffer still
+	// bounds memory, and the ticker still coalesces writes.
+	ch <- hit
 }
 
 func SqxSelect(dest interface{}, sql string, args ...interface{}) error {
@@ -334,14 +341,14 @@ func SummarizeTables(date time.Time) {
 	dateUnix := date.Unix()
 
 	// Idempotent: clear any existing rows for this date before re-inserting.
-	if err := pool.Exec("DELETE FROM hits_summary WHERE date = ?", dateUnix); err != nil {
+	if _, err := pool.Exec("DELETE FROM hits_summary WHERE date = ?", dateUnix); err != nil {
 		log.Println("Could not clear hits_summary", err)
 	}
-	if err := pool.Exec("DELETE FROM named_counts WHERE date = ?", dateUnix); err != nil {
+	if _, err := pool.Exec("DELETE FROM named_counts WHERE date = ?", dateUnix); err != nil {
 		log.Println("Could not clear named_counts", err)
 	}
 
-	err := pool.Exec(`
+	_, err := pool.Exec(`
 		INSERT INTO hits_summary (path, query, title, response_time, time_on_page, is_bot, num, date)
 		SELECT path, query, title, cast(avg(response_time) as int), cast(avg(time_on_page) as int), is_bot, count(*) c, unixepoch(date(created_at/1000, 'unixepoch')) the_date
 		FROM hits
@@ -364,7 +371,7 @@ func SummarizeTables(date time.Time) {
 			GROUP BY %s
 			HAVING c > %d
 	`, col, col, col, col, minCount)
-		err = pool.Exec(sql, dateUnix)
+		_, err = pool.Exec(sql, dateUnix)
 		if err != nil {
 			log.Println("Could not insert named_counts", col, err)
 		}
@@ -380,7 +387,7 @@ func SummarizeTables(date time.Time) {
 		GROUP BY wh, the_date
 		HAVING c > %d
 `, minCount)
-	err = pool.Exec(sql, dateUnix)
+	_, err = pool.Exec(sql, dateUnix)
 	if err != nil {
 		log.Println("Could not insert named_counts", "WxH", err)
 	}

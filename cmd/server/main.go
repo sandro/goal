@@ -33,7 +33,10 @@ func main() {
 	cfg.DBPath = *db
 	cfg.Secure = *secure
 
-	srv := goal.NewServer(cfg)
+	srv, err := goal.NewServer(cfg)
+	if err != nil {
+		log.Fatalf("goal: failed to open database: %v", err)
+	}
 	if err := srv.Start(); err != nil {
 		log.Fatalf("goal: failed to start: %v", err)
 	}

@@ -14,12 +14,14 @@ func testStart(t *testing.T) {
 	if started {
 		Stop()
 	}
-	Start(Configuration{
+	if err := Start(Configuration{
 		HitBufferSize:   1000,
 		PersistInterval: time.Hour, // don't flush during test
 		DBPath:          t.TempDir() + "/middleware.sqlite3",
 		GoalIDKey:       "hitID",
-	})
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
 	t.Cleanup(func() {
 		Stop()
 		if pool != nil {

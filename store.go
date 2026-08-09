@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sandro/go-sqlite-lite/sqx"
+	"github.com/sandro/go-sqlite-lite/slite"
 )
 
 // Store is the storage abstraction for hit data. Self-host uses SQLiteStore
@@ -68,16 +68,20 @@ type TimeseriesResponse struct {
 	Points []TimeseriesPoint
 }
 
-// SQLiteStore implements Store using go-sqlite-lite's DBPool.
+// SQLiteStore implements Store using slite's DBPool.
 type SQLiteStore struct {
-	pool *sqx.DBPool
+	pool *slite.DBPool
 }
 
 // NewSQLiteStore creates a Store backed by a SQLite file at dbPath with a
 // connection pool of the given size. The caller is responsible for running
 // migrations (via Start/migrate) before using the store.
-func NewSQLiteStore(dbPath string, poolSize int) *SQLiteStore {
-	return &SQLiteStore{pool: sqx.NewDBPool("file:"+dbPath, poolSize)}
+func NewSQLiteStore(dbPath string, poolSize int) (*SQLiteStore, error) {
+	pool, err := slite.NewDBPool(dbPath, poolSize)
+	if err != nil {
+		return nil, err
+	}
+	return &SQLiteStore{pool: pool}, nil
 }
 
 func (s *SQLiteStore) Close() error {
@@ -86,55 +90,55 @@ func (s *SQLiteStore) Close() error {
 }
 
 func (s *SQLiteStore) InsertHit(hit Hit) error {
-	conn := s.pool.CheckoutWriter()
-	defer s.pool.CheckinWriter(conn)
-	_, err := conn.Exec2(
-		`INSERT INTO hits (id, path, query, visitor_id, ip, referer, user_agent, browser, os, response_time, is_bot, title, time_on_page, width, height, device_pixel_ratio, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(id) DO UPDATE SET
-			path=excluded.path, query=excluded.query, visitor_id=excluded.visitor_id,
-			ip=excluded.ip, referer=excluded.referer, user_agent=excluded.user_agent,
-			browser=excluded.browser, os=excluded.os, response_time=excluded.response_time,
-			is_bot=excluded.is_bot`,
-		hit.ID, hit.Path, hit.Query, hit.VisitorID, hit.IP, hit.Referer,
-		hit.UserAgent, hit.Browser, hit.OS, hit.ResponseTime, hit.IsBot,
-		hit.Title, hit.TimeOnPage, hit.Width, hit.Height, hit.DevicePixelRatio,
-		hit.CreatedAt,
-	)
-	return err
+	return s.pool.WithWriter(func(c *slite.Conn) error {
+		_, err := c.Exec(
+			`INSERT INTO hits (id, path, query, visitor_id, ip, referer, user_agent, browser, os, response_time, is_bot, title, time_on_page, width, height, device_pixel_ratio, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+				path=excluded.path, query=excluded.query, visitor_id=excluded.visitor_id,
+				ip=excluded.ip, referer=excluded.referer, user_agent=excluded.user_agent,
+				browser=excluded.browser, os=excluded.os, response_time=excluded.response_time,
+				is_bot=excluded.is_bot`,
+			hit.ID, hit.Path, hit.Query, hit.VisitorID, hit.IP, hit.Referer,
+			hit.UserAgent, hit.Browser, hit.OS, hit.ResponseTime, hit.IsBot,
+			hit.Title, hit.TimeOnPage, hit.Width, hit.Height, hit.DevicePixelRatio,
+			hit.CreatedAt,
+		)
+		return err
+	})
 }
 
 func (s *SQLiteStore) UpdateHit(hit Hit) error {
-	conn := s.pool.CheckoutWriter()
-	defer s.pool.CheckinWriter(conn)
-	_, err := conn.Exec2(
-		`INSERT INTO hits (id, title, time_on_page, width, height, device_pixel_ratio, path, query)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(id) DO UPDATE SET
-			title=coalesce(excluded.title, title),
-			time_on_page=coalesce(excluded.time_on_page, time_on_page),
-			width=coalesce(excluded.width, width),
-			height=coalesce(excluded.height, height),
-			device_pixel_ratio=coalesce(excluded.device_pixel_ratio, device_pixel_ratio),
-			path=coalesce(excluded.path, path),
-			query=coalesce(excluded.query, query)`,
-		hit.ID, hit.Title, hit.TimeOnPage, hit.Width, hit.Height,
-		hit.DevicePixelRatio, hit.Path, hit.Query,
-	)
-	return err
+	return s.pool.WithWriter(func(c *slite.Conn) error {
+		_, err := c.Exec(
+			`INSERT INTO hits (id, title, time_on_page, width, height, device_pixel_ratio, path, query)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+				title=coalesce(excluded.title, title),
+				time_on_page=coalesce(excluded.time_on_page, time_on_page),
+				width=coalesce(excluded.width, width),
+				height=coalesce(excluded.height, height),
+				device_pixel_ratio=coalesce(excluded.device_pixel_ratio, device_pixel_ratio),
+				path=coalesce(excluded.path, path),
+				query=coalesce(excluded.query, query)`,
+			hit.ID, hit.Title, hit.TimeOnPage, hit.Width, hit.Height,
+			hit.DevicePixelRatio, hit.Path, hit.Query,
+		)
+		return err
+	})
 }
 
 func (s *SQLiteStore) Summarize(date time.Time) error {
 	dateUnix := date.Unix()
 
-	if err := s.pool.Exec("DELETE FROM hits_summary WHERE date = ?", dateUnix); err != nil {
+	if _, err := s.pool.Exec("DELETE FROM hits_summary WHERE date = ?", dateUnix); err != nil {
 		return err
 	}
-	if err := s.pool.Exec("DELETE FROM named_counts WHERE date = ?", dateUnix); err != nil {
+	if _, err := s.pool.Exec("DELETE FROM named_counts WHERE date = ?", dateUnix); err != nil {
 		return err
 	}
 
-	err := s.pool.Exec(`
+	_, err := s.pool.Exec(`
 		INSERT INTO hits_summary (path, query, title, response_time, time_on_page, is_bot, num, date)
 		SELECT path, query, title, cast(avg(response_time) as int), cast(avg(time_on_page) as int), is_bot, count(*) c, unixepoch(date(created_at/1000, 'unixepoch')) the_date
 		FROM hits
@@ -147,7 +151,7 @@ func (s *SQLiteStore) Summarize(date time.Time) error {
 
 	minCount := 10
 	for _, col := range []string{"referer", "browser", "os"} {
-		err = s.pool.Exec(`
+		_, err = s.pool.Exec(`
 			INSERT INTO named_counts (type, name, num, date)
 			SELECT '`+col+`', `+col+`, count(*) c, unixepoch(date(created_at/1000, 'unixepoch')) the_date
 			FROM hits
@@ -161,7 +165,7 @@ func (s *SQLiteStore) Summarize(date time.Time) error {
 		}
 	}
 
-	err = s.pool.Exec(`
+	_, err = s.pool.Exec(`
 		INSERT INTO named_counts (type, name, num, date)
 		SELECT 'WxH', wh, count(*) c, the_date
 		FROM (SELECT width || 'x' || height as wh, unixepoch(date(created_at/1000, 'unixepoch')) the_date from hits

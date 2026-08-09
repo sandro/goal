@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sandro/go-sqlite-lite/sqx"
+	"github.com/sandro/go-sqlite-lite/slite"
 )
 
 // testStore creates a fresh SQLite DB in a temp dir, runs migrations, and
@@ -20,10 +20,17 @@ func testStore(t *testing.T) *SQLiteStore {
 	tmpFile := filepath.Join(t.TempDir(), "test.sqlite3")
 
 	// Set up global pool and run migrations (migrate uses the global pool).
-	pool = sqx.NewDBPool("file:"+tmpFile, 5)
+	var err error
+	pool, err = slite.NewDBPool(tmpFile, 5)
+	if err != nil {
+		t.Fatalf("NewDBPool: %v", err)
+	}
 	migrate()
 
-	store := NewSQLiteStore(tmpFile, 5)
+	store, err := NewSQLiteStore(tmpFile, 5)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
 	t.Cleanup(func() {
 		Stop()
 		store.Close()
@@ -98,16 +105,16 @@ func TestQueryStats(t *testing.T) {
 		visitor := fmt.Sprintf("v-%d", i%5)
 		isBot := i >= 8
 		err := store.InsertHit(Hit{
-			ID:        fmt.Sprintf("hit-%d", i),
-			Path:      "/",
-			VisitorID: visitor,
-			Browser:   "Chrome",
-			OS:        "Mac",
-			Width:     1920,
-			Height:    1080,
+			ID:         fmt.Sprintf("hit-%d", i),
+			Path:       "/",
+			VisitorID:  visitor,
+			Browser:    "Chrome",
+			OS:         "Mac",
+			Width:      1920,
+			Height:     1080,
 			TimeOnPage: 10000,
-			IsBot:     isBot,
-			CreatedAt: nowMs,
+			IsBot:      isBot,
+			CreatedAt:  nowMs,
 		})
 		if err != nil {
 			t.Fatalf("InsertHit %d: %v", i, err)
