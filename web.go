@@ -20,7 +20,9 @@ import (
 // VisitorCookieName is the cookie name used to persist a visitor ID across
 // sessions. Set via SetVisitorCookie on the beacon response.
 const VisitorCookieName = "_goal_vid"
-const visitorCookieMaxAge = 60 * 60 * 24 * 365 // 1 year
+
+// VisitorCookieMaxAge is the lifetime of the visitor cookie (1 year).
+const VisitorCookieMaxAge = 60 * 60 * 24 * 365 // 1 year
 
 // NewVisitorID generates a random opaque ID for a visitor. It does not encode
 // any PII — it's a random hex string stored in a cookie and the DB.
@@ -41,7 +43,7 @@ func SetVisitorCookie(w http.ResponseWriter, visitorID string, secure bool) {
 		Name:     VisitorCookieName,
 		Value:    visitorID,
 		Path:     "/",
-		MaxAge:   visitorCookieMaxAge,
+		MaxAge:   VisitorCookieMaxAge,
 		HttpOnly: true,
 		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,

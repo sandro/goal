@@ -127,7 +127,7 @@ func GoalMiddleware(config ...GoalMiddlewareConfig) func(http.Handler) http.Hand
 						Name:     VisitorCookieName,
 						Value:    visitorID,
 						Path:     "/",
-						MaxAge:   visitorCookieMaxAge,
+						MaxAge:   VisitorCookieMaxAge,
 						HttpOnly: true,
 						Secure:   cfg.Secure,
 						SameSite: http.SameSiteLaxMode,
