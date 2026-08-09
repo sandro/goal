@@ -271,9 +271,73 @@ func TestRateLimiterRefill(t *testing.T) {
 	}
 }
 
+// TestBeaconRoutesThroughQueue verifies that when the collector is Start()ed,
+// beacon hits batch through the same buffered queue as middleware hits rather
+// than inserting synchronously — that's what gives beacons one-fsync-per-
+// flush and consistent flush-time timestamps.
+func TestBeaconRoutesThroughQueue(t *testing.T) {
+	testStart(t)
+
+	mux := NewCollectorMux(CollectorConfig{}) // no direct Store: queue is the path
+	body := `{"hit_id":"beacon-queue-1","path":"/","title":"Q"}`
+	req := httptest.NewRequest("POST", "/api/hit", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("beacon status = %d, want 204", rec.Code)
+	}
+	if len(hitQueue) != 1 {
+		t.Fatalf("hitQueue len = %d, want 1 (beacon should batch through queue)", len(hitQueue))
+	}
+
+	// Flush and confirm the hit lands.
+	persistHits()
+	var c struct {
+		Num int64 `db:"num"`
+	}
+	if err := pool.Get(&c, `SELECT count(*) as num FROM hits WHERE id = 'beacon-queue-1'`); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if c.Num != 1 {
+		t.Errorf("stored hits = %d, want 1", c.Num)
+	}
+}
+
+func TestPreflight(t *testing.T) {
+	mux := NewCollectorMux(CollectorConfig{})
+	req := httptest.NewRequest("OPTIONS", "/api/hit", nil)
+	req.Header.Set("Origin", "https://example.com")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("preflight status = %d, want 204", rec.Code)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://example.com" {
+		t.Errorf("ACAO = %q, want origin echo", got)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Methods"); got != "POST, OPTIONS" {
+		t.Errorf("ACAM = %q, want POST, OPTIONS", got)
+	}
+
+	// Allowlisted origins are rejected on the preflight too.
+	mux = NewCollectorMux(CollectorConfig{OriginAllowlist: map[string]bool{"https://good.example": true}})
+	req = httptest.NewRequest("OPTIONS", "/api/hit", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("disallowed origin preflight status = %d, want 403", rec.Code)
+	}
+}
+
 func TestParseBeaconForm(t *testing.T) {
 	form := url.Values{
 		"hit_id":             {"abc123"},
+		"key":                {"site-key"},
 		"title":              {"My Page"},
 		"time_on_page":       {"42000"},
 		"width":              {"1920"},
@@ -284,7 +348,7 @@ func TestParseBeaconForm(t *testing.T) {
 	}
 
 	p := parseBeaconForm(form)
-	if p.HitID != "abc123" || p.Title != "My Page" || p.TimeOnPage != 42000 ||
+	if p.HitID != "abc123" || p.Key != "site-key" || p.Title != "My Page" || p.TimeOnPage != 42000 ||
 		p.Width != 1920 || p.Height != 1080 || p.DevicePixelRatio != 2 ||
 		p.Path != "/blog/post" || p.Query != "ref=newsletter" {
 		t.Errorf("parseBeaconForm mismatch: %+v", p)

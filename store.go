@@ -149,7 +149,17 @@ func (s *SQLiteStore) Summarize(date time.Time) error {
 		return err
 	}
 
-	minCount := 10
+	// Scale the named-count threshold with the day's traffic so small sites
+	// still get breakdowns (see summarizeMinCount).
+	var dayTotal struct {
+		Num int64 `db:"num"`
+	}
+	if err := s.pool.Get(&dayTotal,
+		`SELECT count(*) as num FROM hits WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ?`,
+		dateUnix); err != nil {
+		return err
+	}
+	minCount := summarizeMinCount(dayTotal.Num)
 	for _, col := range []string{"referer", "browser", "os"} {
 		_, err = s.pool.Exec(`
 			INSERT INTO named_counts (type, name, num, date)

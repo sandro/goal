@@ -10,6 +10,12 @@ var trueClientIP = http.CanonicalHeaderKey("True-Client-IP")
 var xForwardedFor = http.CanonicalHeaderKey("X-Forwarded-For")
 var xRealIP = http.CanonicalHeaderKey("X-Real-IP")
 
+// trustProxy gates whether proxy-forwarded headers are believed. Set from
+// Config.TrustProxy; must only be enabled when the server sits behind a
+// reverse proxy the operator controls. Otherwise any client can spoof
+// X-Forwarded-For to bypass the rate limiter and pollute IP stats.
+var trustProxy = false
+
 func parseIP(r *http.Request) string {
 	addr := r.RemoteAddr
 	i := strings.LastIndex(addr, ":")
@@ -18,16 +24,18 @@ func parseIP(r *http.Request) string {
 	}
 	ip := addr[:i]
 	ip = strings.NewReplacer("[", "", "]", "").Replace(ip)
-	if tcip := r.Header.Get(trueClientIP); tcip != "" {
-		ip = tcip
-	} else if xrip := r.Header.Get(xRealIP); xrip != "" {
-		ip = xrip
-	} else if xff := r.Header.Get(xForwardedFor); xff != "" {
-		i := strings.Index(xff, ",")
-		if i == -1 {
-			i = len(xff)
+	if trustProxy {
+		if tcip := r.Header.Get(trueClientIP); tcip != "" {
+			ip = tcip
+		} else if xrip := r.Header.Get(xRealIP); xrip != "" {
+			ip = xrip
+		} else if xff := r.Header.Get(xForwardedFor); xff != "" {
+			i := strings.Index(xff, ",")
+			if i == -1 {
+				i = len(xff)
+			}
+			ip = xff[:i]
 		}
-		ip = xff[:i]
 	}
 	if ip == "" || net.ParseIP(ip) == nil {
 		return ""

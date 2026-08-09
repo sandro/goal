@@ -9,6 +9,16 @@
   window.goal.key = window.goal.key || "";
 
   var loadedAt = Date.now();
+  var sent = false;
+
+  function randomString(n) {
+    var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    var out = "";
+    for (var i = 0; i < n; i++) {
+      out += chars.charAt(Math.floor(Math.random() * chars.length));
+    }
+    return out;
+  }
 
   function isBot() {
     var w = window, d = document;
@@ -30,7 +40,8 @@
   // Read hit_id from the short-lived _goal_hit cookie set by the middleware.
   // JS can't read navigation response headers directly, so the server sets a
   // cookie with the hit_id. If absent (page wasn't served through
-  // GoalMiddleware), skip the beacon — there's nothing to update server-side.
+  // GoalMiddleware — static hosts, Netlify, Vercel), recordHit falls back to
+  // a client-generated id and the beacon records the full hit by itself.
   function getHitID() {
     var m = document.cookie.match(/(?:^|; )_goal_hit=([^;]+)/);
     return m ? decodeURIComponent(m[1]) : "";
@@ -39,6 +50,9 @@
   function buildParams(hitID) {
     var params = new URLSearchParams();
     params.set("hit_id", hitID);
+    // The API key goes in the body, never the URL: a query-string key would
+    // leak into access logs and Referer headers.
+    if (window.goal.key) params.set("key", window.goal.key);
     params.set("title", document.title);
     params.set("time_on_page", Date.now() - loadedAt);
     params.set("width", window.screen.width);
@@ -50,11 +64,7 @@
   }
 
   function buildUrl() {
-    var url = window.goal.url;
-    if (window.goal.key) {
-      url += (url.indexOf("?") === -1 ? "?" : "&") + "key=" + encodeURIComponent(window.goal.key);
-    }
-    return url;
+    return window.goal.url;
   }
 
   // sendBeacon is the preferred transport: fire-and-forget on unload, survives
@@ -83,10 +93,12 @@
   }
 
   function recordHit() {
-    if (isBot() || dntEnabled()) return;
+    // sent guards against duplicate beacons: visibilitychange and pagehide
+    // both fire on page close, and either alone is enough.
+    if (sent || isBot() || dntEnabled()) return;
+    sent = true;
 
-    var hitID = getHitID();
-    if (!hitID) return;
+    var hitID = getHitID() || randomString(10);
 
     sendBeacon(buildUrl(), buildParams(hitID));
   }
@@ -106,6 +118,12 @@
   window.addEventListener("pagehide", function() {
     recordHit();
   }, { capture: true });
+
+  // If the page is restored from bfcache it can be hidden/closed again, so
+  // allow another beacon.
+  window.addEventListener("pageshow", function() {
+    sent = false;
+  });
 
   // --- SPA route change detection ---
   // Single-page apps change routes via history.pushState/replaceState without
@@ -127,6 +145,8 @@
     if (current === lastRoute) return;
     // Fire beacon for the page being navigated away from.
     recordHit();
+    // Allow the next route (or page close) to send its own beacon.
+    sent = false;
     // Reset the timer for the new page.
     loadedAt = Date.now();
     lastRoute = current;

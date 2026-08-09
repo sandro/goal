@@ -12,11 +12,14 @@ docker compose up -d
 
 Dashboard: `http://localhost:8080/dashboard`
 
-The SQLite database persists in a Docker volume (`goal-data`). To back it up, copy the file from the volume:
+The SQLite database persists in a Docker volume (`goal-data`). To back it up, use the `sqlite3` CLI's online backup (WAL-safe — a plain file copy can lose the latest writes that still live in the `-wal` file):
 
 ```bash
-docker cp $(docker compose ps -q goal):/data/goal.sqlite3 ./backup.sqlite3
+docker exec $(docker compose ps -q goal) sh -c 'sqlite3 /data/goal.sqlite3 ".backup /data/backup.sqlite3"'
+docker cp $(docker compose ps -q goal):/data/backup.sqlite3 ./backup.sqlite3
 ```
+
+Or `VACUUM INTO '/data/backup.sqlite3'` from a `sqlite3` prompt. Litestream works too.
 
 ### Build from source
 
@@ -33,11 +36,15 @@ go run ./cmd/server -addr=:8080 -db=goal.sqlite3
 
 ## Flags
 
-| Flag     | Default          | Description                              |
-|----------|------------------|------------------------------------------|
-| `-addr`  | `:8080`          | Listen address                           |
-| `-db`    | `goal.sqlite3`   | SQLite database path                     |
-| `-secure`| `false`          | Set Secure flag on cookies (behind HTTPS) |
+| Flag                | Default          | Description                                                           |
+|---------------------|------------------|-----------------------------------------------------------------------|
+| `-addr`             | `:8080`          | Listen address                                                        |
+| `-db`               | `goal.sqlite3`   | SQLite database path                                                  |
+| `-secure`           | `false`          | Set Secure flag on cookies (behind HTTPS)                             |
+| `-token`            | *(empty)*        | Protect dashboard + stats API with HTTP Basic (token as password)     |
+| `-trust-proxy`      | `false`          | Trust `X-Forwarded-For`/`X-Real-IP`/`True-Client-IP` — only behind your own reverse proxy |
+| `-hash-ip`          | `false`          | Store daily-salted hashes of visitor IPs instead of raw IPs           |
+| `-retention-days`   | `0`              | Delete raw hits older than N days (`0` = keep forever; summaries kept) |
 
 ## Using the middleware in your Go app
 
@@ -57,7 +64,7 @@ func main() {
 }
 ```
 
-The middleware sets an `X-Goal-Hit` response header and a short-lived `_goal_hit` cookie. The embedded `goal.js` beacon reads the cookie and POSTs browser-side data (title, time on page, viewport) to `/api/hit` on `visibilitychange`/`pagehide`.
+The middleware sets an `X-Goal-Hit` response header and a short-lived `_goal_hit` cookie. The embedded `goal.js` beacon POSTs browser-side data (title, time on page, viewport) to `/api/hit` on `visibilitychange`/`pagehide`. The beacon also works standalone on static sites — if the middleware never set the cookie it generates its own hit ID, and sends a `_goal_vid` visitor cookie so uniques are counted across pages.
 
 Add the beacon to your HTML:
 
@@ -66,7 +73,7 @@ Add the beacon to your HTML:
 <script src="/goal.js" defer></script>
 ```
 
-For cross-origin collection (beacon from a different domain than the collector), set the API key and collector URL:
+For cross-origin collection (beacon from a different domain than the collector), set the API key and collector URL. The key is sent in the POST body, not the URL, so it never leaks into access logs or Referer headers:
 
 ```html
 <script>window.goal = { key: "your-api-key", url: "https://collector.example.com/api/hit" }</script>
@@ -110,6 +117,7 @@ go test -race ./...
 ## Deployment notes
 
 - **HTTPS**: Use the `-secure` flag when running behind HTTPS (TLS-terminating reverse proxy) so cookies are set with the Secure flag.
-- **Reverse proxy**: Put goal behind nginx/Caddy for TLS. The beacon endpoint handles CORS with `Access-Control-Allow-Origin` echoing the request Origin.
-- **Backups**: The SQLite file at `-db` path is the complete state. Use Litestream for continuous replication, or copy the file periodically (SQLite handles concurrent reads safely; brief writes during copy are fine with WAL mode).
-- **Data retention**: Hits are stored indefinitely. The daily summarizer rolls up raw hits into `hits_summary` and `named_counts` tables for fast dashboard queries.
+- **Reverse proxy**: Put goal behind nginx/Caddy for TLS. The beacon endpoint handles CORS with `Access-Control-Allow-Origin` echoing the request Origin (plus `Vary: Origin`). Do NOT enable `-trust-proxy` unless the proxy strips client-supplied forwarding headers — otherwise anyone can spoof an IP and bypass the rate limiter.
+- **Backups**: The SQLite file at `-db` path is the complete state, but under WAL mode the latest writes live in the `-wal` file. Use Litestream for continuous replication, or the `sqlite3` CLI's `.backup` / `VACUUM INTO` (both WAL-safe); copying only the main file loses recent hits.
+- **Data retention**: Raw hits are kept indefinitely unless `-retention-days` is set; the daily summarizer rolls them up into `hits_summary` and `named_counts` tables (which are never purged, so the dashboard keeps full history) and backfills the last 7 days on startup.
+- **Privacy**: `-hash-ip` replaces raw IPs with daily-salted hashes (unlinkable across days); sensitive query params (`token`, `code`, `password`, …) are stripped from stored query strings and referers.

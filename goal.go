@@ -29,13 +29,26 @@ type Configuration struct {
 	PersistInterval time.Duration
 	DBPath          string
 	GoalIDKey       string
+	// TrustProxy trusts X-Forwarded-For / X-Real-IP / True-Client-IP.
+	// Only enable behind a reverse proxy you control; otherwise clients can
+	// spoof their IP to bypass rate limiting.
+	TrustProxy bool
+	// HashIPs stores a daily-salted SHA-256 of visitor IPs instead of raw IPs.
+	HashIPs bool
+	// RetentionDays keeps raw hits for N days (0 = keep forever). Summary
+	// tables are kept regardless — they're tiny and drive the dashboard.
+	RetentionDays int
+	// StripSensitiveQuery removes credential-like params (token, code, key,
+	// password, ...) from stored query strings and referers. Default true.
+	StripSensitiveQuery bool
 }
 
 var DefaultConfig = Configuration{
-	HitBufferSize:   10000,
-	PersistInterval: time.Second * 2,
-	DBPath:          "goal-01-09-2024.sqlite3",
-	GoalIDKey:       "hitID",
+	HitBufferSize:       10000,
+	PersistInterval:     time.Second * 2,
+	DBPath:              "goal-01-09-2024.sqlite3",
+	GoalIDKey:           "hitID",
+	StripSensitiveQuery: true,
 }
 var Config Configuration
 var hitQueue chan Hit
@@ -63,6 +76,7 @@ func Start(config ...Configuration) error {
 	}
 	hitQueue = make(chan Hit, Config.HitBufferSize)
 	updateHitQueue = make(chan Hit, Config.HitBufferSize)
+	trustProxy = Config.TrustProxy
 	var err error
 	pool, err = slite.NewDBPool(Config.DBPath, 5)
 	if err != nil {
@@ -91,13 +105,20 @@ func Start(config ...Configuration) error {
 
 // Stop cancels the background context, which unblocks poll and summarizeJob.
 // It then waits for both goroutines to finish so a final flush completes
-// before Stop returns. Safe to call once; calling Stop without Start is a no-op.
+// before Stop returns, and closes the global connection pool. Safe to call
+// once; calling Stop without Start is a no-op.
 func Stop() {
 	if !started {
 		return
 	}
 	ctxCancel()
 	wg.Wait() // wait for poll + summarizeJob to finish (final flush)
+	if pool != nil {
+		pool.Close()
+		pool = nil
+	}
+	hitQueue = nil
+	updateHitQueue = nil
 	started = false
 }
 
@@ -249,6 +270,9 @@ func copyStr(s string) string {
 }
 
 func Record(req *http.Request, extra RecordExtra) (error, string) {
+	if req == nil {
+		return ErrNotStarted, ""
+	}
 	r := req.Clone(context.Background())
 	if !started {
 		return ErrNotStarted, ""
@@ -261,10 +285,10 @@ func Record(req *http.Request, extra RecordExtra) (error, string) {
 	}
 	hit := Hit{
 		ID:               extra.HitID,
-		Path:             strings.Clone(r.URL.EscapedPath()),
-		Query:            strings.Clone(r.URL.RawQuery),
-		IP:               parseIP(r),
-		Referer:          strings.Clone(r.Header.Get("Referer")),
+		Path:             truncate(strings.Clone(r.URL.EscapedPath()), maxPathLen),
+		Query:            cleanQuery(r.URL.RawQuery),
+		IP:               ipFor(r),
+		Referer:          cleanReferer(r.Header.Get("Referer")),
 		UserAgent:        strings.Clone(r.UserAgent()),
 		Browser:          parseBrowser(r),
 		OS:               parseOS(r),
@@ -291,38 +315,35 @@ func Update(extra RecordExtra) error {
 	}
 	hit := Hit{
 		ID:               extra.HitID,
-		Title:            extra.Title,
+		Title:            truncate(extra.Title, maxTitleLen),
 		TimeOnPage:       extra.TimeOnPage,
 		Width:            extra.Width,
 		Height:           extra.Height,
 		DevicePixelRatio: extra.DevicePixelRatio,
-		Path:             extra.Path,
-		Query:            extra.Query,
+		Path:             truncate(extra.Path, maxPathLen),
+		Query:            cleanQuery(extra.Query),
 	}
 	sendHit(updateHitQueue, hit)
 	return nil
 }
 
-// sendHit enqueues a hit without blocking the request handler. If the buffer
-// is full (sustained load beyond the flusher's throughput) the hit is dropped
-// rather than stalling the response. Callers that must not lose data should
-// size HitBufferSize for their peak rate.
+// sendHit enqueues a hit, blocking until the flusher has room. Backpressure
+// applies to the request handler rather than silently losing analytics data;
+// HitBufferSize bounds how much memory a burst can consume.
 func sendHit(ch chan Hit, hit Hit) {
-	// Blocking send: when the buffer is full the caller waits for the flusher
-	// to drain rather than silently dropping analytics data. The buffer still
-	// bounds memory, and the ticker still coalesces writes.
 	ch <- hit
-}
-
-func SqxSelect(dest interface{}, sql string, args ...interface{}) error {
-	return pool.Select(dest, sql, args...)
 }
 
 func summarizeJob(sctx context.Context) {
 	defer wg.Done()
 	now := time.Now().UTC()
 	tomorrow := now.AddDate(0, 0, 1).Truncate(dayDuration)
-	SummarizeTables(tomorrow.Add(-dayDuration))
+	// Backfill the last 7 days (idempotent) so days the server was down still
+	// get summarized, then enforce retention on the raw hits.
+	for i := 1; i <= 7; i++ {
+		SummarizeTables(tomorrow.Add(-time.Duration(i) * dayDuration))
+	}
+	purgeRawHits()
 	ticker := time.NewTicker(tomorrow.Sub(now))
 	defer ticker.Stop()
 	for {
@@ -331,9 +352,27 @@ func summarizeJob(sctx context.Context) {
 			// After the first fire (tomorrow), reset to a steady 24h interval.
 			ticker.Reset(dayDuration)
 			SummarizeTables(today.Add(-dayDuration).Truncate(dayDuration))
+			purgeRawHits()
 		case <-sctx.Done():
 			return
 		}
+	}
+}
+
+// purgeRawHits deletes raw hits older than Config.RetentionDays (no-op when
+// 0). Summary tables are untouched — they stay small and drive the dashboard.
+func purgeRawHits() {
+	if Config.RetentionDays <= 0 {
+		return
+	}
+	cutoff := time.Now().AddDate(0, 0, -Config.RetentionDays).UnixMilli()
+	n, err := pool.Exec("DELETE FROM hits WHERE created_at < ?", cutoff)
+	if err != nil {
+		log.Println("Could not purge old hits", err)
+		return
+	}
+	if rows, _ := n.RowsAffected(); rows > 0 {
+		log.Printf("purged %d raw hits older than %d days", rows, Config.RetentionDays)
 	}
 }
 
@@ -359,7 +398,17 @@ func SummarizeTables(date time.Time) {
 		log.Println("Could not insert hits_summary", err)
 	}
 
-	minCount := 10
+	// Scale the named-count threshold with the day's traffic so small sites
+	// still get breakdowns (see summarizeMinCount).
+	var dayTotal struct {
+		Num int64 `db:"num"`
+	}
+	if err := pool.Get(&dayTotal,
+		`SELECT count(*) as num FROM hits WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ?`,
+		dateUnix); err != nil {
+		log.Println("Could not count day hits", err)
+	}
+	minCount := summarizeMinCount(dayTotal.Num)
 	cols := []string{"referer", "browser", "os"}
 	for _, col := range cols {
 		sql := fmt.Sprintf(`

@@ -1,7 +1,11 @@
 package goal
 
 import (
+	"bufio"
 	"context"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -35,9 +39,48 @@ func (o *GoalHttpWriter) Write(p []byte) (int, error) {
 	return o.ResponseWriter.Write(p)
 }
 
+// Flush forwards http.Flusher (SSE, streaming). Handlers that type-assert
+// w.(http.Flusher) would otherwise break behind the wrapper.
+func (o *GoalHttpWriter) Flush() {
+	if f, ok := o.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Hijack forwards http.Hijacker (WebSockets).
+func (o *GoalHttpWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := o.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, fmt.Errorf("goal: underlying ResponseWriter does not support hijacking")
+}
+
+// Push forwards http.Pusher (HTTP/2 server push).
+func (o *GoalHttpWriter) Push(target string, opts *http.PushOptions) error {
+	if p, ok := o.ResponseWriter.(http.Pusher); ok {
+		return p.Push(target, opts)
+	}
+	return http.ErrNotSupported
+}
+
+// ReadFrom forwards io.ReaderFrom so io.Copy can use sendfile/optimized paths
+// instead of falling back to a buffered copy.
+func (o *GoalHttpWriter) ReadFrom(r io.Reader) (int64, error) {
+	if rf, ok := o.ResponseWriter.(io.ReaderFrom); ok {
+		o.recordOnce.Do(func() {
+			o.RecordExtra.ResponseTime = time.Since(o.startAt).Milliseconds()
+			Record(o.Request, o.RecordExtra)
+		})
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(struct{ io.Writer }{o.ResponseWriter}, r)
+}
+
 type GoalMiddlewareConfig struct {
 	Next      func(r *http.Request) bool
 	VisitorID func(r *http.Request) string
+	// Secure sets the Secure flag on cookies. Set when serving behind HTTPS.
+	Secure bool
 }
 
 var GoalMiddlewareConfigDefault = GoalMiddlewareConfig{
@@ -70,11 +113,32 @@ func GoalMiddleware(config ...GoalMiddlewareConfig) func(http.Handler) http.Hand
 			extra := RecordExtra{HitID: hitID}
 			if cfg.VisitorID != nil {
 				extra.VisitorID = cfg.VisitorID(r)
+			} else {
+				// Persist a visitor cookie so server-side-only tracking (no
+				// goal.js beacon) still gets unique visitors. First visit
+				// sets the cookie; subsequent visits reuse it.
+				visitorID := ""
+				if c, err := r.Cookie(VisitorCookieName); err == nil {
+					visitorID = c.Value
+				}
+				if visitorID == "" {
+					visitorID = NewVisitorID()
+					http.SetCookie(w, &http.Cookie{
+						Name:     VisitorCookieName,
+						Value:    visitorID,
+						Path:     "/",
+						MaxAge:   visitorCookieMaxAge,
+						HttpOnly: true,
+						Secure:   cfg.Secure,
+						SameSite: http.SameSiteLaxMode,
+					})
+				}
+				extra.VisitorID = visitorID
 			}
 			ww := GoalHttpWriter{
 				ResponseWriter: w,
-				Request:         r,
-				startAt:         time.Now(),
+				Request:        r,
+				startAt:        time.Now(),
 				RecordExtra:    extra,
 			}
 			// Expose the hit_id to the handler via context.
@@ -90,6 +154,7 @@ func GoalMiddleware(config ...GoalMiddlewareConfig) func(http.Handler) http.Hand
 				Path:     "/",
 				MaxAge:   60, // 1 minute — just long enough for the beacon script
 				HttpOnly: false,
+				Secure:   cfg.Secure,
 				SameSite: http.SameSiteLaxMode,
 			})
 			next.ServeHTTP(&ww, r.WithContext(ctx))

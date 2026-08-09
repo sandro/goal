@@ -1,8 +1,10 @@
 package goal
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -137,4 +139,57 @@ func TestGoalMiddlewarePassesThroughBody(t *testing.T) {
 	if rec.Body.String() != "response body" {
 		t.Errorf("body = %q, want %q", rec.Body.String(), "response body")
 	}
+}
+
+// The wrapper must forward the optional interfaces (Flusher, Hijacker,
+// Pusher, ReaderFrom) or handlers that type-assert them — SSE, websockets,
+// HTTP/2 push — break behind the middleware.
+func TestGoalHttpWriterForwardsOptionalInterfaces(t *testing.T) {
+	// A ResponseWriter that supports Flusher and ReaderFrom but nothing else.
+	special := &specialResponseWriter{header: http.Header{}}
+	ww := &GoalHttpWriter{
+		ResponseWriter: special,
+		Request:        httptest.NewRequest("GET", "/", nil),
+	}
+
+	asIface := interface{}(ww)
+	if _, ok := asIface.(http.Flusher); !ok {
+		t.Error("GoalHttpWriter does not implement http.Flusher")
+	}
+	if _, ok := asIface.(http.Hijacker); !ok {
+		t.Error("GoalHttpWriter does not implement http.Hijacker")
+	}
+	if _, ok := asIface.(http.Pusher); !ok {
+		t.Error("GoalHttpWriter does not implement http.Pusher")
+	}
+	if _, ok := asIface.(io.ReaderFrom); !ok {
+		t.Error("GoalHttpWriter does not implement io.ReaderFrom")
+	}
+
+	// Flush should reach the underlying writer.
+	ww.Flush()
+	if !special.flushed {
+		t.Error("Flush did not reach underlying ResponseWriter")
+	}
+
+	// ReaderFrom should use the underlying optimized path.
+	n, err := ww.ReadFrom(strings.NewReader("hello"))
+	if err != nil || n != 5 || !special.readFromCalled {
+		t.Errorf("ReadFrom = (%d, %v), readFromCalled=%v; want (5, nil, true)", n, err, special.readFromCalled)
+	}
+}
+
+type specialResponseWriter struct {
+	header         http.Header
+	flushed        bool
+	readFromCalled bool
+}
+
+func (s *specialResponseWriter) Header() http.Header         { return s.header }
+func (s *specialResponseWriter) Write(b []byte) (int, error) { return len(b), nil }
+func (s *specialResponseWriter) WriteHeader(int)             {}
+func (s *specialResponseWriter) Flush()                      { s.flushed = true }
+func (s *specialResponseWriter) ReadFrom(r io.Reader) (int64, error) {
+	s.readFromCalled = true
+	return io.Copy(io.Discard, r)
 }

@@ -2,6 +2,7 @@ package goal
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -51,6 +52,7 @@ func SetVisitorCookie(w http.ResponseWriter, visitorID string, secure bool) {
 // BeaconPayload is the JSON/form body sent by goal.js via navigator.sendBeacon.
 type BeaconPayload struct {
 	HitID            string `json:"hit_id"`
+	Key              string `json:"key"` // site API key (body, never the URL)
 	Title            string `json:"title"`
 	TimeOnPage       int64  `json:"time_on_page"`
 	Width            int    `json:"width"`
@@ -62,9 +64,9 @@ type BeaconPayload struct {
 
 // CollectorConfig configures the beacon collector handler.
 type CollectorConfig struct {
-	Store    Store
-	Sites    *siteRegistry
-	Secure   bool // set Secure flag on cookies (true in production behind HTTPS)
+	Store  Store
+	Sites  *siteRegistry
+	Secure bool // set Secure flag on cookies (true in production behind HTTPS)
 	// OriginAllowlist, if non-nil, restricts which Origin headers are
 	// accepted. Empty/nil means accept all (suitable for self-host dev).
 	OriginAllowlist map[string]bool
@@ -74,10 +76,11 @@ type CollectorConfig struct {
 // from flooding the collector. The hosted version will replace this with a
 // Redis-backed limiter; the interface (allow(ip) bool) stays the same.
 type rateLimiter struct {
-	mu      sync.Mutex
-	buckets map[string]*tokenBucket
-	rate    int           // tokens per second
-	burst   int            // max bucket size
+	mu        sync.Mutex
+	buckets   map[string]*tokenBucket
+	rate      int       // tokens per second
+	burst     int       // max bucket size
+	lastSweep time.Time // last time idle buckets were evicted
 }
 
 type tokenBucket struct {
@@ -96,18 +99,29 @@ func newRateLimiter(rate, burst int) *rateLimiter {
 func (rl *rateLimiter) allow(ip string) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+	now := time.Now()
+	// Evict buckets idle for over an hour so spoofed or churned IPs can't
+	// grow the map without bound.
+	if now.Sub(rl.lastSweep) > time.Hour {
+		for k, b := range rl.buckets {
+			if now.Sub(b.last) > time.Hour {
+				delete(rl.buckets, k)
+			}
+		}
+		rl.lastSweep = now
+	}
 	b, ok := rl.buckets[ip]
 	if !ok {
-		b = &tokenBucket{tokens: rl.burst, last: time.Now()}
+		b = &tokenBucket{tokens: rl.burst, last: now}
 		rl.buckets[ip] = b
 	}
 	// Refill based on elapsed time.
-	elapsed := time.Since(b.last).Seconds()
+	elapsed := now.Sub(b.last).Seconds()
 	b.tokens += int(elapsed * float64(rl.rate))
 	if b.tokens > rl.burst {
 		b.tokens = rl.burst
 	}
-	b.last = time.Now()
+	b.last = now
 	if b.tokens <= 0 {
 		return false
 	}
@@ -126,6 +140,25 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 	limiter := newRateLimiter(10, 20) // 10 req/s per IP, burst 20
 
 	mux.HandleFunc("/api/hit", func(w http.ResponseWriter, r *http.Request) {
+		// CORS preflight: browsers ask before a cross-origin beacon carrying
+		// custom headers (X-Goal-Key). Answer 204 with allowed methods instead
+		// of a 405, and enforce the allowlist on the preflight too.
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+			w.Header().Set("Access-Control-Max-Age", "86400")
+			w.Header().Add("Vary", "Origin, Access-Control-Request-Method")
+			if origin := r.Header.Get("Origin"); origin != "" {
+				if cfg.OriginAllowlist != nil && !cfg.OriginAllowlist[origin] {
+					http.Error(w, "origin not allowed", http.StatusForbidden)
+					return
+				}
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Add("Vary", "Origin")
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -149,33 +182,8 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
-		}
-
-		// API key from header or query param. The JS snippet sets
-		// X-Goal-Key (or ?key= for GET fallback).
-		apiKey := r.Header.Get("X-Goal-Key")
-		if apiKey == "" {
-			apiKey = r.URL.Query().Get("key")
-		}
-		siteID := ""
-		if cfg.Sites != nil {
-			siteID = cfg.Sites.Lookup(apiKey)
-			if siteID == "" {
-				// In self-host mode with no registry configured, accept
-				// all beacons. In hosted mode this is the auth gate.
-				// TODO: enforce strictly in hosted mode.
-			}
-		}
-		_ = siteID // used in hosted mode for tenancy
-
-		// Visitor ID: from cookie, or generate a new one.
-		visitorID := ""
-		if c, err := r.Cookie(VisitorCookieName); err == nil && c.Value != "" {
-			visitorID = c.Value
-		}
-		isNewVisitor := visitorID == ""
-		if isNewVisitor {
-			visitorID = NewVisitorID()
+			// Vary so shared caches don't serve one origin's ACAO to another.
+			w.Header().Add("Vary", "Origin")
 		}
 
 		// Parse beacon payload. sendBeacon sends as text/plain with
@@ -201,24 +209,58 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 			payload = parseBeaconForm(r.Form)
 		}
 
+		// API key: from the POST body (goal.js) so it stays out of access
+		// logs and Referer headers, falling back to header and query for
+		// backward compat. (r.Form already merges body + query params, so
+		// the body value wins.)
+		apiKey := payload.Key
+		if apiKey == "" {
+			apiKey = r.Header.Get("X-Goal-Key")
+		}
+		if apiKey == "" {
+			apiKey = r.URL.Query().Get("key")
+		}
+		siteID := ""
+		if cfg.Sites != nil {
+			siteID = cfg.Sites.Lookup(apiKey)
+			if siteID == "" {
+				// In self-host mode with no registry configured, accept
+				// all beacons. In hosted mode this is the auth gate.
+				// TODO: enforce strictly in hosted mode.
+			}
+		}
+		_ = siteID // used in hosted mode for tenancy
+
+		// Visitor ID: from cookie, or generate a new one.
+		visitorID := ""
+		if c, err := r.Cookie(VisitorCookieName); err == nil && c.Value != "" {
+			visitorID = c.Value
+		}
+		isNewVisitor := visitorID == ""
+		if isNewVisitor {
+			visitorID = NewVisitorID()
+		}
+
 		// Build the hit. The server-side fields (IP, UA, browser, OS,
 		// referer) come from the request; the browser-side fields
-		// (title, time_on_page, viewport) come from the payload.
+		// (title, time_on_page, viewport) come from the payload. All
+		// client-supplied fields are capped so a hostile beacon can't
+		// store unbounded junk.
 		hit := Hit{
-			ID:               payload.HitID,
-			Path:             payload.Path,
-			Query:            payload.Query,
-			Title:            payload.Title,
+			ID:               truncate(payload.HitID, 64),
+			Path:             truncate(payload.Path, maxPathLen),
+			Query:            cleanQuery(payload.Query),
+			Title:            truncate(payload.Title, maxTitleLen),
 			VisitorID:        visitorID,
-			IP:               ip,
-			Referer:          r.Header.Get("Referer"),
-			UserAgent:        r.UserAgent(),
+			IP:               ipFor(r),
+			Referer:          cleanReferer(r.Header.Get("Referer")),
+			UserAgent:        truncate(r.UserAgent(), 512),
 			Browser:          parseBrowser(r),
 			OS:               parseOS(r),
-			TimeOnPage:       payload.TimeOnPage,
-			Width:            payload.Width,
-			Height:           payload.Height,
-			DevicePixelRatio: payload.DevicePixelRatio,
+			TimeOnPage:       clampInt64(payload.TimeOnPage, 0, 86400000), // max 24h
+			Width:            clampInt(payload.Width, 0, 100000),
+			Height:           clampInt(payload.Height, 0, 100000),
+			DevicePixelRatio: clampInt(payload.DevicePixelRatio, 0, 8),
 			IsBot:            isbot.Is(isbot.Bot(r)),
 			CreatedAt:        time.Now().UnixMilli(),
 		}
@@ -229,11 +271,13 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 			hit.DevicePixelRatio = 1
 		}
 
-		// Insert directly via the store. The beacon endpoint writes
-		// synchronously (single hit, low volume per request) rather than
-		// going through the buffered queue. The middleware path (server-
-		// side recording) uses the queue since it's on every request.
-		if cfg.Store != nil {
+		// Route through the same buffered queue as middleware hits so beacons
+		// batch into the flusher's single transaction (one fsync per flush)
+		// and get consistent flush-time timestamps. When the collector hasn't
+		// been Start()ed (tests, embedded use), fall back to a direct insert.
+		if hitQueue != nil {
+			sendHit(hitQueue, hit)
+		} else if cfg.Store != nil {
 			if err := cfg.Store.InsertHit(hit); err != nil {
 				log.Println("goal: beacon insert error:", err)
 				// Don't 500 — the beacon is fire-and-forget from the
@@ -352,6 +396,7 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 func parseBeaconForm(form url.Values) BeaconPayload {
 	return BeaconPayload{
 		HitID:            form.Get("hit_id"),
+		Key:              form.Get("key"),
 		Title:            form.Get("title"),
 		TimeOnPage:       parseInt64(form.Get("time_on_page")),
 		Width:            parseInt(form.Get("width")),
@@ -369,4 +414,43 @@ func parseInt64(s string) int64 {
 
 func parseInt(s string) int {
 	return int(parseInt64(s))
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func clampInt64(v, lo, hi int64) int64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// requireToken wraps next with HTTP Basic auth (any username, token as the
+// password). An empty token disables auth. The dashboard's JS fetches /api/*
+// same-origin, so after the browser's first 401→login prompt the cached
+// Basic credentials are attached to those fetches automatically.
+func requireToken(token string, next http.Handler) http.Handler {
+	if token == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, pass, ok := r.BasicAuth()
+		if !ok || subtle.ConstantTimeCompare([]byte(pass), []byte(token)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Basic realm="goal", charset="UTF-8"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

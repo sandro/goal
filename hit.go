@@ -28,11 +28,13 @@ type Hit struct {
 
 func GenHitID() string {
 	const size = 10
-	var buf [8]byte // 8 bytes → 11 base64 chars after stripping
+	// 8 random bytes → 11 base64 chars, sliced to 10 → ~58 bits of entropy.
+	// Unpredictable (not timestamp-derived) so hit IDs can't be enumerated.
+	var buf [8]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		panic("crypto/rand failed: " + err.Error())
 	}
 	b64 := base64.StdEncoding.EncodeToString(buf[:])
 	b64 = strings.NewReplacer("+", "", "/", "").Replace(b64)
-	return b64[:size] // 11 chars available, slice to 10
+	return b64[:size]
 }

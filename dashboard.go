@@ -64,14 +64,18 @@ func DashboardMux() *http.ServeMux {
 // the dashboard mux into a single ServeMux. The collector takes /api/* and
 // /goal.js; the dashboard takes / and /dashboard/*. This is the single mux
 // a self-hosted server serves.
-func ComposeMux(collector, dashboard *http.ServeMux) *http.ServeMux {
+//
+// token, when non-empty, protects the dashboard and the stats endpoints with
+// HTTP Basic auth (token as password). The beacon endpoint /api/hit stays
+// public — it's the collector.
+func ComposeMux(collector, dashboard *http.ServeMux, token string) *http.ServeMux {
 	top := http.NewServeMux()
 	// Collector routes: exact-match the API paths and the beacon snippet.
 	top.Handle("POST /api/hit", collector)
-	top.Handle("GET /api/stats", collector)
-	top.Handle("GET /api/timeseries", collector)
+	top.Handle("GET /api/stats", requireToken(token, collector))
+	top.Handle("GET /api/timeseries", requireToken(token, collector))
 	top.Handle("GET /goal.js", collector)
 	// Dashboard routes.
-	top.Handle("/", dashboard)
+	top.Handle("/", requireToken(token, dashboard))
 	return top
 }

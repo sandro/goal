@@ -65,23 +65,31 @@ func TestParseOS(t *testing.T) {
 }
 
 func TestParseIP(t *testing.T) {
+	// Proxy-forwarded headers are only believed when trustProxy is set.
+	defer func() { trustProxy = false }()
+
 	cases := []struct {
 		name       string
 		remoteAddr string
 		headers    map[string]string
+		trustProxy bool
 		want       string
 	}{
-		{"direct", "192.168.1.1:12345", map[string]string{}, "192.168.1.1"},
-		{"x-forwarded-for", "10.0.0.1:80", map[string]string{"X-Forwarded-For": "203.0.113.5, 70.0.0.1"}, "203.0.113.5"},
-		{"x-real-ip", "10.0.0.1:80", map[string]string{"X-Real-IP": "198.51.100.7"}, "198.51.100.7"},
-		{"true-client-ip", "10.0.0.1:80", map[string]string{"True-Client-IP": "198.51.100.9"}, "198.51.100.9"},
-		{"true-client-ip-priority", "10.0.0.1:80", map[string]string{"True-Client-IP": "1.1.1.1", "X-Real-IP": "2.2.2.2"}, "1.1.1.1"},
-		{"ipv6", "[2001:db8::1]:12345", map[string]string{}, "2001:db8::1"},
-		{"invalid", "not-an-ip:12345", map[string]string{}, ""},
-		{"empty", "", map[string]string{}, ""},
+		{"direct", "192.168.1.1:12345", map[string]string{}, false, "192.168.1.1"},
+		{"x-forwarded-for", "10.0.0.1:80", map[string]string{"X-Forwarded-For": "203.0.113.5, 70.0.0.1"}, true, "203.0.113.5"},
+		{"x-real-ip", "10.0.0.1:80", map[string]string{"X-Real-IP": "198.51.100.7"}, true, "198.51.100.7"},
+		{"true-client-ip", "10.0.0.1:80", map[string]string{"True-Client-IP": "198.51.100.9"}, true, "198.51.100.9"},
+		{"true-client-ip-priority", "10.0.0.1:80", map[string]string{"True-Client-IP": "1.1.1.1", "X-Real-IP": "2.2.2.2"}, true, "1.1.1.1"},
+		// Without trustProxy, spoofed headers are ignored — the rate limiter
+		// and IP stats key on the real socket address.
+		{"header-ignored-without-trust", "10.0.0.1:80", map[string]string{"X-Forwarded-For": "203.0.113.5"}, false, "10.0.0.1"},
+		{"ipv6", "[2001:db8::1]:12345", map[string]string{}, false, "2001:db8::1"},
+		{"invalid", "not-an-ip:12345", map[string]string{}, false, ""},
+		{"empty", "", map[string]string{}, false, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			trustProxy = c.trustProxy
 			r := httptest.NewRequest("GET", "/", nil)
 			r.RemoteAddr = c.remoteAddr
 			for k, v := range c.headers {

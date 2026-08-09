@@ -7,9 +7,13 @@
 //
 // Flags:
 //
-//	-addr    listen address (default ":8080")
-//	-db      SQLite database path (default "goal.sqlite3")
-//	-secure  set Secure flag on cookies (use behind HTTPS)
+//	-addr            listen address (default ":8080")
+//	-db              SQLite database path (default "goal.sqlite3")
+//	-secure          set Secure flag on cookies (use behind HTTPS)
+//	-token           protect dashboard + stats API with this token (HTTP Basic password)
+//	-trust-proxy     trust X-Forwarded-For / X-Real-IP / True-Client-IP (only behind your own reverse proxy)
+//	-hash-ip         store daily-salted SHA-256 of visitor IPs instead of raw IPs
+//	-retention-days  keep raw hits for N days, 0 = forever (summary tables always kept)
 package main
 
 import (
@@ -26,12 +30,20 @@ func main() {
 	addr := flag.String("addr", ":8080", "listen address")
 	db := flag.String("db", "goal.sqlite3", "SQLite database path")
 	secure := flag.Bool("secure", false, "set Secure flag on cookies (use behind HTTPS)")
+	token := flag.String("token", "", "protect dashboard + stats API with this token (HTTP Basic password)")
+	trustProxy := flag.Bool("trust-proxy", false, "trust X-Forwarded-For / X-Real-IP / True-Client-IP (only behind your own reverse proxy)")
+	hashIPs := flag.Bool("hash-ip", false, "store daily-salted SHA-256 of visitor IPs instead of raw IPs")
+	retentionDays := flag.Int("retention-days", 0, "keep raw hits for N days, 0 = forever (summary tables always kept)")
 	flag.Parse()
 
 	cfg := goal.DefaultServerConfig()
 	cfg.Addr = *addr
 	cfg.DBPath = *db
 	cfg.Secure = *secure
+	cfg.Token = *token
+	cfg.TrustProxy = *trustProxy
+	cfg.HashIPs = *hashIPs
+	cfg.RetentionDays = *retentionDays
 
 	srv, err := goal.NewServer(cfg)
 	if err != nil {

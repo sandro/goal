@@ -24,6 +24,17 @@ type ServerConfig struct {
 	// PersistInterval is how often the background flusher writes buffered
 	// hits to the store. Default 2s.
 	PersistInterval time.Duration
+	// Token, when non-empty, protects the dashboard and /api/stats with HTTP
+	// Basic auth (token as the password). The beacon endpoint stays public.
+	Token string
+	// TrustProxy trusts X-Forwarded-For / X-Real-IP / True-Client-IP. Only
+	// enable behind a reverse proxy you control.
+	TrustProxy bool
+	// HashIPs stores a daily-salted SHA-256 of visitor IPs instead of raw IPs.
+	HashIPs bool
+	// RetentionDays keeps raw hits for N days (0 = keep forever). Summary
+	// tables are always kept.
+	RetentionDays int
 }
 
 // DefaultServerConfig returns sensible defaults for a self-hosted server.
@@ -85,10 +96,14 @@ func (s *Server) Start() error {
 	// Boot the collector package-level state (migrations, queues, poller,
 	// summarizer). This shares the global pool with the store.
 	if err := Start(Configuration{
-		HitBufferSize:   s.cfg.HitBufferSize,
-		PersistInterval: s.cfg.PersistInterval,
-		DBPath:          s.cfg.DBPath,
-		GoalIDKey:       "hitID",
+		HitBufferSize:       s.cfg.HitBufferSize,
+		PersistInterval:     s.cfg.PersistInterval,
+		DBPath:              s.cfg.DBPath,
+		GoalIDKey:           "hitID",
+		TrustProxy:          s.cfg.TrustProxy,
+		HashIPs:             s.cfg.HashIPs,
+		RetentionDays:       s.cfg.RetentionDays,
+		StripSensitiveQuery: true,
 	}); err != nil {
 		return err
 	}
@@ -101,7 +116,7 @@ func (s *Server) Start() error {
 		Secure: s.cfg.Secure,
 	})
 	dashboard := DashboardMux()
-	mux := ComposeMux(collector, dashboard)
+	mux := ComposeMux(collector, dashboard, s.cfg.Token)
 
 	s.httpd = &http.Server{
 		Addr:              s.cfg.Addr,
