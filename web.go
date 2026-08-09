@@ -72,6 +72,10 @@ type CollectorConfig struct {
 	// OriginAllowlist, if non-nil, restricts which Origin headers are
 	// accepted. Empty/nil means accept all (suitable for self-host dev).
 	OriginAllowlist map[string]bool
+	// Instance is the collector the beacon hits are queued to. Nil means the
+	// package-level default instance (DefaultInstance); when it hasn't been
+	// Start()ed either, hits fall back to direct Store inserts.
+	Instance *Instance
 }
 
 // rateLimiter is a simple per-IP token bucket stub. It prevents a single IP
@@ -142,6 +146,10 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 	limiter := newRateLimiter(10, 20) // 10 req/s per IP, burst 20
 
 	mux.HandleFunc("/api/hit", func(w http.ResponseWriter, r *http.Request) {
+		inst := cfg.Instance
+		if inst == nil {
+			inst = defaultInst
+		}
 		// CORS preflight: browsers ask before a cross-origin beacon carrying
 		// custom headers (X-Goal-Key). Answer 204 with allowed methods instead
 		// of a 405, and enforce the allowlist on the preflight too.
@@ -166,7 +174,7 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 			return
 		}
 
-		ip := parseIP(r)
+		ip := inst.parseIP(r)
 
 		// Rate limit per IP.
 		if !limiter.allow(ip) {
@@ -251,11 +259,11 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 		hit := Hit{
 			ID:               truncate(payload.HitID, 64),
 			Path:             truncate(payload.Path, maxPathLen),
-			Query:            cleanQuery(payload.Query),
+			Query:            inst.cleanQuery(payload.Query),
 			Title:            truncate(payload.Title, maxTitleLen),
 			VisitorID:        visitorID,
-			IP:               ipFor(r),
-			Referer:          cleanReferer(r.Header.Get("Referer")),
+			IP:               inst.ipFor(r),
+			Referer:          inst.cleanReferer(r.Header.Get("Referer")),
 			UserAgent:        truncate(r.UserAgent(), 512),
 			Browser:          parseBrowser(r),
 			OS:               parseOS(r),
@@ -277,8 +285,8 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 		// batch into the flusher's single transaction (one fsync per flush)
 		// and get consistent flush-time timestamps. When the collector hasn't
 		// been Start()ed (tests, embedded use), fall back to a direct insert.
-		if hitQueue != nil {
-			sendHit(hitQueue, hit)
+		if inst.hitQueue != nil {
+			inst.sendHit(inst.hitQueue, hit)
 		} else if cfg.Store != nil {
 			if err := cfg.Store.InsertHit(hit); err != nil {
 				log.Println("goal: beacon insert error:", err)

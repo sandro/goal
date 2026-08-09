@@ -50,13 +50,15 @@ func DefaultServerConfig() ServerConfig {
 
 // Server is a self-hosted goal analytics server. It runs the collector
 // (beacon endpoint + background flusher + daily summarizer) and serves the
-// dashboard UI from a single HTTP mux.
+// dashboard UI from a single HTTP mux. The server owns its own Instance, so
+// it never touches the package-level default instance.
 type Server struct {
 	cfg    ServerConfig
 	store  Store
 	httpd  *http.Server
 	sites  *siteRegistry
 	stopCh chan struct{}
+	inst   *Instance
 }
 
 // NewServer creates a Server from the given config. It does not start
@@ -86,16 +88,17 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		store:  store,
 		sites:  sites,
 		stopCh: make(chan struct{}),
+		inst:   &Instance{},
 	}, nil
 }
 
-// Start boots the collector (Start + migrate + background flusher/summarizer)
-// and the HTTP server. It returns immediately; the HTTP server runs in a
+// Start boots the collector (migrations, background flusher/summarizer) and
+// the HTTP server. It returns immediately; the HTTP server runs in a
 // goroutine. Call Stop for a graceful shutdown.
 func (s *Server) Start() error {
-	// Boot the collector package-level state (migrations, queues, poller,
-	// summarizer). This shares the global pool with the store.
-	if err := Start(Configuration{
+	// Boot the server's own instance (migrations, queues, poller,
+	// summarizer). Its pool is shared with the store via the same DBPath.
+	if err := s.inst.Start(Configuration{
 		HitBufferSize:       s.cfg.HitBufferSize,
 		PersistInterval:     s.cfg.PersistInterval,
 		DBPath:              s.cfg.DBPath,
@@ -109,11 +112,12 @@ func (s *Server) Start() error {
 	}
 
 	// Build the collector mux (beacon + stats API + goal.js) wired to our
-	// store, and the dashboard mux, then compose them.
+	// store and instance, and the dashboard mux, then compose them.
 	collector := NewCollectorMux(CollectorConfig{
-		Store:  s.store,
-		Sites:  s.sites,
-		Secure: s.cfg.Secure,
+		Store:    s.store,
+		Sites:    s.sites,
+		Secure:   s.cfg.Secure,
+		Instance: s.inst,
 	})
 	dashboard := DashboardMux()
 	mux := ComposeMux(collector, dashboard, s.cfg.Token)
@@ -148,7 +152,7 @@ func (s *Server) Stop() {
 	if err := s.httpd.Shutdown(ctx); err != nil {
 		log.Println("goal: HTTP shutdown error:", err)
 	}
-	Stop() // collector: cancel ctx → poll flushes, summarizer exits
+	s.inst.Stop() // collector: cancel ctx → poll flushes, summarizer exits
 	if err := s.store.Close(); err != nil {
 		log.Println("goal: store close error:", err)
 	}

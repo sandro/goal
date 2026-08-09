@@ -25,32 +25,27 @@ func TestStripSensitiveQuery(t *testing.T) {
 }
 
 func TestCleanQueryHonorsConfig(t *testing.T) {
-	old := Config.StripSensitiveQuery
-	defer func() { Config.StripSensitiveQuery = old }()
-
-	Config.StripSensitiveQuery = false
-	if got := cleanQuery("token=abc"); got != "token=abc" {
-		t.Errorf("StripSensitiveQuery=false: got %q, want untouched", got)
+	if got := cleanQuery("token=abc", false); got != "token=abc" {
+		t.Errorf("strip=false: got %q, want untouched", got)
 	}
-	Config.StripSensitiveQuery = true
-	if got := cleanQuery("token=abc"); got != "" {
-		t.Errorf("StripSensitiveQuery=true: got %q, want empty", got)
+	if got := cleanQuery("token=abc", true); got != "" {
+		t.Errorf("strip=true: got %q, want empty", got)
 	}
 }
 
 func TestCleanReferer(t *testing.T) {
-	old := Config.StripSensitiveQuery
-	defer func() { Config.StripSensitiveQuery = old }()
-	Config.StripSensitiveQuery = true
-
-	if got := cleanReferer("https://google.com/search?q=goal"); got != "https://google.com/search?q=goal" {
+	if got := cleanReferer("https://google.com/search?q=goal", true); got != "https://google.com/search?q=goal" {
 		t.Errorf("cleanReferer(no sensitive) = %q", got)
 	}
-	if got := cleanReferer("https://site.com/oauth?code=abc&state=xyz"); got != "https://site.com/oauth" {
+	if got := cleanReferer("https://site.com/oauth?code=abc&state=xyz", true); got != "https://site.com/oauth" {
 		t.Errorf("cleanReferer(sensitive) = %q", got)
 	}
-	if got := cleanReferer("https://site.com/page?q=" + string(make([]byte, 3000))); len(got) > maxRefLen {
+	if got := cleanReferer("https://site.com/page?q="+string(make([]byte, 3000)), true); len(got) > maxRefLen {
 		t.Errorf("cleanReferer not truncated: len %d > %d", len(got), maxRefLen)
+	}
+	// strip=false leaves the query intact.
+	if got := cleanReferer("https://site.com/oauth?code=abc", false); got != "https://site.com/oauth?code=abc" {
+		t.Errorf("cleanReferer(strip=false) = %q", got)
 	}
 }
 

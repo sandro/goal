@@ -288,16 +288,16 @@ func TestBeaconRoutesThroughQueue(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("beacon status = %d, want 204", rec.Code)
 	}
-	if len(hitQueue) != 1 {
-		t.Fatalf("hitQueue len = %d, want 1 (beacon should batch through queue)", len(hitQueue))
+	if len(defaultInst.hitQueue) != 1 {
+		t.Fatalf("hitQueue len = %d, want 1 (beacon should batch through queue)", len(defaultInst.hitQueue))
 	}
 
 	// Flush and confirm the hit lands.
-	persistHits()
+	defaultInst.persistHits()
 	var c struct {
 		Num int64 `db:"num"`
 	}
-	if err := pool.Get(&c, `SELECT count(*) as num FROM hits WHERE id = 'beacon-queue-1'`); err != nil {
+	if err := defaultInst.pool.Get(&c, `SELECT count(*) as num FROM hits WHERE id = 'beacon-queue-1'`); err != nil {
 		t.Fatalf("Get: %v", err)
 	}
 	if c.Num != 1 {

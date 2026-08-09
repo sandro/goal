@@ -74,9 +74,9 @@ func hashIP(ip string, day time.Time) string {
 
 // cleanQuery truncates and optionally strips sensitive params from a raw
 // query string before storage.
-func cleanQuery(raw string) string {
+func cleanQuery(raw string, strip bool) string {
 	raw = truncate(raw, maxQueryLen)
-	if Config.StripSensitiveQuery {
+	if strip {
 		return stripSensitiveQuery(raw)
 	}
 	return raw
@@ -84,9 +84,9 @@ func cleanQuery(raw string) string {
 
 // cleanReferer truncates a Referer header and strips sensitive params from
 // its query portion.
-func cleanReferer(raw string) string {
+func cleanReferer(raw string, strip bool) string {
 	raw = truncate(raw, maxRefLen)
-	if Config.StripSensitiveQuery {
+	if strip {
 		if i := strings.IndexByte(raw, '?'); i >= 0 {
 			q := stripSensitiveQuery(raw[i+1:])
 			if q == "" {
@@ -100,13 +100,24 @@ func cleanReferer(raw string) string {
 
 // ipFor returns the request IP, optionally hashed. Shared by the middleware
 // and beacon paths so both apply the same policy.
-func ipFor(r *http.Request) string {
-	ip := parseIP(r)
-	if Config.HashIPs && ip != "" {
+func ipFor(r *http.Request, hashIPs bool) string {
+	ip := parseIP(r, false)
+	if hashIPs && ip != "" {
 		return hashIP(ip, time.Now())
 	}
 	return ip
 }
+
+// cleanQuery applies the instance's StripSensitiveQuery setting.
+func (i *Instance) cleanQuery(raw string) string { return cleanQuery(raw, i.Config.StripSensitiveQuery) }
+
+// cleanReferer applies the instance's StripSensitiveQuery setting.
+func (i *Instance) cleanReferer(raw string) string {
+	return cleanReferer(raw, i.Config.StripSensitiveQuery)
+}
+
+// ipFor applies the instance's HashIPs setting.
+func (i *Instance) ipFor(r *http.Request) string { return ipFor(r, i.Config.HashIPs) }
 
 // summarizeMinCount scales the named-count threshold with the day's traffic:
 // a fixed floor of 10 hides every breakdown on small hobbyist sites (8

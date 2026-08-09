@@ -65,9 +65,6 @@ func TestParseOS(t *testing.T) {
 }
 
 func TestParseIP(t *testing.T) {
-	// Proxy-forwarded headers are only believed when trustProxy is set.
-	defer func() { trustProxy = false }()
-
 	cases := []struct {
 		name       string
 		remoteAddr string
@@ -89,13 +86,12 @@ func TestParseIP(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			trustProxy = c.trustProxy
 			r := httptest.NewRequest("GET", "/", nil)
 			r.RemoteAddr = c.remoteAddr
 			for k, v := range c.headers {
 				r.Header.Set(k, v)
 			}
-			got := parseIP(r)
+			got := parseIP(r, c.trustProxy)
 			if got != c.want {
 				t.Errorf("parseIP() = %q, want %q", got, c.want)
 			}

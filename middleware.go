@@ -20,21 +20,32 @@ type GoalHttpWriter struct {
 	Request     *http.Request
 	startAt     time.Time
 	RecordExtra RecordExtra
-	recordOnce  sync.Once
+	// Inst is the instance the hit is recorded to. Nil means the package-
+	// level default instance (DefaultInstance).
+	Inst       *Instance
+	recordOnce sync.Once
+}
+
+// record resolves the target instance and records the hit exactly once.
+func (o *GoalHttpWriter) record() {
+	inst := o.Inst
+	if inst == nil {
+		inst = defaultInst
+	}
+	o.RecordExtra.ResponseTime = time.Since(o.startAt).Milliseconds()
+	inst.Record(o.Request, o.RecordExtra)
 }
 
 func (o *GoalHttpWriter) WriteHeader(code int) {
 	o.recordOnce.Do(func() {
-		o.RecordExtra.ResponseTime = time.Since(o.startAt).Milliseconds()
-		Record(o.Request, o.RecordExtra)
+		o.record()
 	})
 	o.ResponseWriter.WriteHeader(code)
 }
 
 func (o *GoalHttpWriter) Write(p []byte) (int, error) {
 	o.recordOnce.Do(func() {
-		o.RecordExtra.ResponseTime = time.Since(o.startAt).Milliseconds()
-		Record(o.Request, o.RecordExtra)
+		o.record()
 	})
 	return o.ResponseWriter.Write(p)
 }
@@ -68,8 +79,7 @@ func (o *GoalHttpWriter) Push(target string, opts *http.PushOptions) error {
 func (o *GoalHttpWriter) ReadFrom(r io.Reader) (int64, error) {
 	if rf, ok := o.ResponseWriter.(io.ReaderFrom); ok {
 		o.recordOnce.Do(func() {
-			o.RecordExtra.ResponseTime = time.Since(o.startAt).Milliseconds()
-			Record(o.Request, o.RecordExtra)
+			o.record()
 		})
 		return rf.ReadFrom(r)
 	}
@@ -81,6 +91,9 @@ type GoalMiddlewareConfig struct {
 	VisitorID func(r *http.Request) string
 	// Secure sets the Secure flag on cookies. Set when serving behind HTTPS.
 	Secure bool
+	// Instance is the collector the hits are recorded to. Nil means the
+	// package-level default instance (DefaultInstance).
+	Instance *Instance
 }
 
 var GoalMiddlewareConfigDefault = GoalMiddlewareConfig{
@@ -97,12 +110,16 @@ func goalMiddlewareConfigDefault(config ...GoalMiddlewareConfig) GoalMiddlewareC
 
 // GoalMiddleware records a hit exactly once per request, on the first Write
 // or WriteHeader. The hit_id is exposed three ways for the JS beacon:
-//   - request context (keyed by Config.GoalIDKey) for server-side handlers
+//   - request context (keyed by the instance's GoalIDKey) for server-side handlers
 //   - X-Goal-Hit response header
 //   - _goal_hit short-lived cookie (read by goal.js, since JS can't read
 //     navigation response headers directly)
 func GoalMiddleware(config ...GoalMiddlewareConfig) func(http.Handler) http.Handler {
 	cfg := goalMiddlewareConfigDefault(config...)
+	inst := cfg.Instance
+	if inst == nil {
+		inst = defaultInst
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if cfg.Next != nil && cfg.Next(r) {
@@ -140,9 +157,10 @@ func GoalMiddleware(config ...GoalMiddlewareConfig) func(http.Handler) http.Hand
 				Request:        r,
 				startAt:        time.Now(),
 				RecordExtra:    extra,
+				Inst:           inst,
 			}
 			// Expose the hit_id to the handler via context.
-			ctx := context.WithValue(r.Context(), Config.GoalIDKey, hitID)
+			ctx := context.WithValue(r.Context(), inst.Config.GoalIDKey, hitID)
 			// Expose via response header (visible to fetch/XHR; navigation
 			// headers aren't readable by JS, so we also set a cookie).
 			w.Header().Set("X-Goal-Hit", hitID)

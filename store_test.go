@@ -14,18 +14,18 @@ import (
 // closes the store. Safe to call repeatedly — each call gets its own DB.
 func testStore(t *testing.T) *SQLiteStore {
 	t.Helper()
-	if started {
+	if defaultInst.started {
 		Stop()
 	}
 	tmpFile := filepath.Join(t.TempDir(), "test.sqlite3")
 
-	// Set up global pool and run migrations (migrate uses the global pool).
+	// Set up the default instance's pool and run migrations on it.
 	var err error
-	pool, err = slite.NewDBPool(tmpFile, 5)
+	defaultInst.pool, err = slite.NewDBPool(tmpFile, 5)
 	if err != nil {
 		t.Fatalf("NewDBPool: %v", err)
 	}
-	migrate()
+	defaultInst.migrate()
 
 	store, err := NewSQLiteStore(tmpFile, 5)
 	if err != nil {
@@ -34,8 +34,8 @@ func testStore(t *testing.T) *SQLiteStore {
 	t.Cleanup(func() {
 		Stop()
 		store.Close()
-		if pool != nil {
-			pool.Close()
+		if defaultInst.pool != nil {
+			defaultInst.pool.Close()
 		}
 	})
 	return store

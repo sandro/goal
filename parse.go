@@ -10,13 +10,12 @@ var trueClientIP = http.CanonicalHeaderKey("True-Client-IP")
 var xForwardedFor = http.CanonicalHeaderKey("X-Forwarded-For")
 var xRealIP = http.CanonicalHeaderKey("X-Real-IP")
 
-// trustProxy gates whether proxy-forwarded headers are believed. Set from
-// Config.TrustProxy; must only be enabled when the server sits behind a
-// reverse proxy the operator controls. Otherwise any client can spoof
-// X-Forwarded-For to bypass the rate limiter and pollute IP stats.
-var trustProxy = false
-
-func parseIP(r *http.Request) string {
+// parseIP returns the client IP. Proxy-forwarded headers (X-Forwarded-For /
+// X-Real-IP / True-Client-IP) are only believed when trustProxy is true —
+// that must only be enabled when the server sits behind a reverse proxy the
+// operator controls. Otherwise any client can spoof X-Forwarded-For to
+// bypass the rate limiter and pollute IP stats.
+func parseIP(r *http.Request, trustProxy bool) string {
 	addr := r.RemoteAddr
 	i := strings.LastIndex(addr, ":")
 	if i == -1 {
@@ -41,6 +40,11 @@ func parseIP(r *http.Request) string {
 		return ""
 	}
 	return ip
+}
+
+// parseIP applies the instance's TrustProxy setting.
+func (i *Instance) parseIP(r *http.Request) string {
+	return parseIP(r, i.trustProxy)
 }
 
 func parseBrowser(r *http.Request) string {

@@ -50,54 +50,67 @@ var DefaultConfig = Configuration{
 	GoalIDKey:           "hitID",
 	StripSensitiveQuery: true,
 }
-var Config Configuration
-var hitQueue chan Hit
-var updateHitQueue chan Hit
 
-// flushWake is a 1-slot signal the flusher polls in addition to the persist
-// ticker: sendHit pokes it when the queue crosses the batch threshold, so a
-// burst is written immediately instead of piling up for a full interval.
-var flushWake chan struct{}
+// Instance is a self-contained collector: its own config, database pool,
+// hit queues, and background goroutines. Multiple Instances can run in one
+// process — one per tenant/site — which is what the hosted version does.
+// The zero value is ready to use; call Start, then Record/Update through the
+// instance, and Stop when done.
+type Instance struct {
+	Config Configuration
 
-// persistMu serializes flushes. The poll goroutine is the usual caller, but
-// tests (and the hosted store) may flush directly; two concurrent drains would
-// interleave transactions.
-var persistMu sync.Mutex
+	pool           *slite.DBPool
+	hitQueue       chan Hit
+	updateHitQueue chan Hit
+	started        bool
+	ctx            context.Context
+	ctxCancel      context.CancelFunc
+	wg             sync.WaitGroup
+	trustProxy     bool
 
-var started = false
-var pool *slite.DBPool
+	// flushWake is a 1-slot signal the flusher polls in addition to the
+	// persist ticker: sendHit pokes it when the queue crosses the batch
+	// threshold, so a burst is written immediately instead of piling up for
+	// a full interval.
+	flushWake chan struct{}
+
+	// persistMu serializes flushes. The poll goroutine is the usual caller,
+	// but tests (and the hosted store) may flush directly; two concurrent
+	// drains would interleave transactions.
+	persistMu sync.Mutex
+}
+
+// ErrNotStarted is returned by Record/Update when the instance has not been
+// Start()ed.
 var ErrNotStarted = fmt.Errorf("goal not started. Use Start function")
-var ctx context.Context
-var ctxCancel context.CancelFunc
+
 var hourDuration = time.Second * 60 * 60
 var dayDuration = hourDuration * 24
 
-// wg tracks the background goroutines (poll, summarizeJob) so Stop can wait
-// for the final flush to complete before returning.
-var wg sync.WaitGroup
-
-func Start(config ...Configuration) error {
-	if started {
+// Start boots the instance: opens the database, runs migrations, and starts
+// the background flusher and daily summarizer. Idempotent per instance.
+func (i *Instance) Start(config ...Configuration) error {
+	if i.started {
 		return nil
 	}
-	ctx, ctxCancel = context.WithCancel(context.Background())
-	Config = DefaultConfig
+	i.ctx, i.ctxCancel = context.WithCancel(context.Background())
+	i.Config = DefaultConfig
 	if len(config) > 0 {
-		Config = config[0]
+		i.Config = config[0]
 	}
-	hitQueue = make(chan Hit, Config.HitBufferSize)
-	updateHitQueue = make(chan Hit, Config.HitBufferSize)
-	flushWake = make(chan struct{}, 1)
-	trustProxy = Config.TrustProxy
+	i.hitQueue = make(chan Hit, i.Config.HitBufferSize)
+	i.updateHitQueue = make(chan Hit, i.Config.HitBufferSize)
+	i.flushWake = make(chan struct{}, 1)
+	i.trustProxy = i.Config.TrustProxy
 	var err error
-	pool, err = slite.NewDBPool(Config.DBPath, 5)
+	i.pool, err = slite.NewDBPool(i.Config.DBPath, 5)
 	if err != nil {
-		return fmt.Errorf("goal: open database %q: %w", Config.DBPath, err)
+		return fmt.Errorf("goal: open database %q: %w", i.Config.DBPath, err)
 	}
 	// WAL mode: one fsync per commit instead of two, and readers never block
 	// on the writer. journal_mode is persistent per database file; synchronous
 	// is per-connection, so set it on the writer (the only conn that writes).
-	err = pool.WithWriter(func(c *slite.Conn) error {
+	err = i.pool.WithWriter(func(c *slite.Conn) error {
 		if _, err := c.Exec("PRAGMA journal_mode = WAL"); err != nil {
 			return err
 		}
@@ -107,86 +120,117 @@ func Start(config ...Configuration) error {
 	if err != nil {
 		return fmt.Errorf("goal: configure database: %w", err)
 	}
-	migrate()
-	wg.Add(2)
-	go poll(ctx)
-	go summarizeJob(ctx)
-	started = true
+	i.migrate()
+	i.wg.Add(2)
+	go i.poll(i.ctx)
+	go i.summarizeJob(i.ctx)
+	i.started = true
 	return nil
 }
 
 // Stop cancels the background context, which unblocks poll and summarizeJob.
 // It then waits for both goroutines to finish so a final flush completes
-// before Stop returns, and closes the global connection pool. Safe to call
-// once; calling Stop without Start is a no-op.
-func Stop() {
-	if !started {
+// before Stop returns, and closes the connection pool. Safe to call once;
+// calling Stop without Start is a no-op.
+func (i *Instance) Stop() {
+	if !i.started {
 		return
 	}
-	ctxCancel()
-	wg.Wait() // wait for poll + summarizeJob to finish (final flush)
-	if pool != nil {
-		pool.Close()
-		pool = nil
+	i.ctxCancel()
+	i.wg.Wait() // wait for poll + summarizeJob to finish (final flush)
+	if i.pool != nil {
+		i.pool.Close()
+		i.pool = nil
 	}
-	hitQueue = nil
-	updateHitQueue = nil
-	flushWake = nil
-	started = false
+	i.hitQueue = nil
+	i.updateHitQueue = nil
+	i.flushWake = nil
+	i.started = false
 }
 
-func migrate() {
+// DefaultInstance returns the package-level instance that the legacy
+// Start/Stop/Record/Update/SummarizeTables functions operate on, so embedded
+// apps that use the single-collector API can also pass it explicitly (e.g.
+// to GoalMiddlewareConfig.Instance).
+func DefaultInstance() *Instance { return defaultInst }
+
+// defaultInst backs the package-level API, preserving the original
+// single-collector usage: goal.Start(...), goal.Record(...), etc.
+var defaultInst = &Instance{}
+
+// Start is the package-level wrapper over DefaultInstance. See
+// Instance.Start.
+func Start(config ...Configuration) error { return defaultInst.Start(config...) }
+
+// Stop is the package-level wrapper over DefaultInstance. See Instance.Stop.
+func Stop() { defaultInst.Stop() }
+
+// Record is the package-level wrapper over DefaultInstance. See
+// Instance.Record.
+func Record(req *http.Request, extra RecordExtra) (error, string) {
+	return defaultInst.Record(req, extra)
+}
+
+// Update is the package-level wrapper over DefaultInstance. See
+// Instance.Update.
+func Update(extra RecordExtra) error { return defaultInst.Update(extra) }
+
+// SummarizeTables is the package-level wrapper over DefaultInstance. See
+// Instance.SummarizeTables.
+func SummarizeTables(date time.Time) { defaultInst.SummarizeTables(date) }
+
+func (i *Instance) migrate() {
 	// sliteimigrate.NewDB adapts the pool to imigrate's Executor interface
 	// (Exec + GetVersions); migrations run on the pool's writer conn.
 	// migrationsDir embeds migrations/*.sql. Pass it directly with
 	// Dirname="migrations" so imigrate reads from the embed root + "/migrations".
 	// (Using fs.Sub + "." produces "./<file>" paths that embed.FS rejects.)
-	migrator := imigrate.NewIMigrator(sliteimigrate.NewDB(pool), migrationsDir)
+	migrator := imigrate.NewIMigrator(sliteimigrate.NewDB(i.pool), migrationsDir)
 	migrator.Logger = imigrate.DiscardLogger
 	if err := migrator.Up(-1, 0); err != nil {
 		log.Println("goal: migration error:", err)
 	}
 }
 
-func poll(pctx context.Context) {
-	defer wg.Done()
-	ticker := time.NewTicker(Config.PersistInterval)
+func (i *Instance) poll(pctx context.Context) {
+	defer i.wg.Done()
+	ticker := time.NewTicker(i.Config.PersistInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-pctx.Done():
-			persistHits() // final flush of anything still buffered
+			i.persistHits() // final flush of anything still buffered
 			return
 		case <-ticker.C:
-			persistHits()
-		case <-flushWake:
-			persistHits()
+			i.persistHits()
+		case <-i.flushWake:
+			i.persistHits()
 		}
 	}
 }
 
-func persistHits() {
-	persistMu.Lock()
-	defer persistMu.Unlock()
+func (i *Instance) persistHits() {
+	i.persistMu.Lock()
+	defer i.persistMu.Unlock()
 	// One transaction per flush: every queued insert and update commits in a
 	// single fsync regardless of batch size. BulkInserter still chunks at the
 	// bind limit, but all chunks share the transaction.
-	if len(hitQueue)+len(updateHitQueue) == 0 {
+	if len(i.hitQueue)+len(i.updateHitQueue) == 0 {
 		return
 	}
-	err := pool.Tx(func(c *slite.Conn) error {
-		if err := insertHits(c); err != nil {
+	err := i.pool.Tx(func(c *slite.Conn) error {
+		if err := i.insertHits(c); err != nil {
 			return err
 		}
-		return updateHits(c)
+		return i.updateHits(c)
 	})
 	if err != nil {
 		log.Println("goal: flush error:", err)
 	}
 }
 
-func insertHits(c *slite.Conn) error {
-	size := len(hitQueue)
+func (i *Instance) insertHits(c *slite.Conn) error {
+	size := len(i.hitQueue)
 	if size < 1 {
 		return nil
 	}
@@ -206,8 +250,8 @@ func insertHits(c *slite.Conn) error {
 			is_bot=excluded.is_bot
 			`,
 		c)
-	for i := 0; i < size; i++ {
-		hit := <-hitQueue
+	for j := 0; j < size; j++ {
+		hit := <-i.hitQueue
 		bulk.Add(
 			hit.ID,
 			hit.Path,
@@ -226,8 +270,8 @@ func insertHits(c *slite.Conn) error {
 	return bulk.Done()
 }
 
-func updateHits(c *slite.Conn) error {
-	size := len(updateHitQueue)
+func (i *Instance) updateHits(c *slite.Conn) error {
+	size := len(i.updateHitQueue)
 	if size < 1 {
 		return nil
 	}
@@ -236,8 +280,8 @@ func updateHits(c *slite.Conn) error {
 	// multiple beacons (title, then time_on_page), so several queued updates
 	// usually target one row.
 	compressedHits := make(map[string]Hit)
-	for i := 0; i < size; i++ {
-		hit := <-updateHitQueue
+	for j := 0; j < size; j++ {
+		hit := <-i.updateHitQueue
 		compressedHits[hit.ID] = hit
 	}
 	bulk := slite.NewBulkInserter(
@@ -280,18 +324,15 @@ type RecordExtra struct {
 	Query            string
 }
 
-func copyStr(s string) string {
-	ss := make([]byte, len(s))
-	copy(ss, s)
-	return string(ss)
-}
-
-func Record(req *http.Request, extra RecordExtra) (error, string) {
+// Record records a server-side hit (middleware path). The hit is queued and
+// flushed in batches by the background flusher. Returns the hit ID on
+// success, or ErrNotStarted when the instance isn't running.
+func (i *Instance) Record(req *http.Request, extra RecordExtra) (error, string) {
 	if req == nil {
 		return ErrNotStarted, ""
 	}
 	r := req.Clone(context.Background())
-	if !started {
+	if !i.started {
 		return ErrNotStarted, ""
 	}
 	if extra.DevicePixelRatio == 0 {
@@ -303,9 +344,9 @@ func Record(req *http.Request, extra RecordExtra) (error, string) {
 	hit := Hit{
 		ID:               extra.HitID,
 		Path:             truncate(strings.Clone(r.URL.EscapedPath()), maxPathLen),
-		Query:            cleanQuery(r.URL.RawQuery),
-		IP:               ipFor(r),
-		Referer:          cleanReferer(r.Header.Get("Referer")),
+		Query:            i.cleanQuery(r.URL.RawQuery),
+		IP:               i.ipFor(r),
+		Referer:          i.cleanReferer(r.Header.Get("Referer")),
 		UserAgent:        strings.Clone(r.UserAgent()),
 		Browser:          parseBrowser(r),
 		OS:               parseOS(r),
@@ -319,12 +360,14 @@ func Record(req *http.Request, extra RecordExtra) (error, string) {
 		IsBot:            isbot.Is(isbot.Bot(r)),
 		CreatedAt:        time.Now().UnixMilli(),
 	}
-	sendHit(hitQueue, hit)
+	i.sendHit(i.hitQueue, hit)
 	return nil, hit.ID
 }
 
-func Update(extra RecordExtra) error {
-	if !started {
+// Update merges browser-side supplementary data (title, time_on_page,
+// viewport) into a previously recorded hit. No-op when HitID is empty.
+func (i *Instance) Update(extra RecordExtra) error {
+	if !i.started {
 		return ErrNotStarted
 	}
 	if extra.HitID == "" {
@@ -338,39 +381,39 @@ func Update(extra RecordExtra) error {
 		Height:           extra.Height,
 		DevicePixelRatio: extra.DevicePixelRatio,
 		Path:             truncate(extra.Path, maxPathLen),
-		Query:            cleanQuery(extra.Query),
+		Query:            i.cleanQuery(extra.Query),
 	}
-	sendHit(updateHitQueue, hit)
+	i.sendHit(i.updateHitQueue, hit)
 	return nil
 }
 
 // sendHit enqueues a hit, blocking until the flusher has room. Backpressure
 // applies to the request handler rather than silently losing analytics data;
 // HitBufferSize bounds how much memory a burst can consume.
-func sendHit(ch chan Hit, hit Hit) {
+func (i *Instance) sendHit(ch chan Hit, hit Hit) {
 	ch <- hit
 	// Batch-or-timeout: when the queue is half full, wake the flusher now
 	// instead of waiting up to a full persist interval. The ticker still
 	// covers the low-traffic case (the "timeout"); this is the "min" that
 	// keeps a burst from blocking handlers.
-	if flushWake != nil && len(hitQueue)+len(updateHitQueue) >= Config.HitBufferSize/2 {
+	if i.flushWake != nil && len(i.hitQueue)+len(i.updateHitQueue) >= i.Config.HitBufferSize/2 {
 		select {
-		case flushWake <- struct{}{}:
+		case i.flushWake <- struct{}{}:
 		default: // a wake is already pending; the flusher will drain everything
 		}
 	}
 }
 
-func summarizeJob(sctx context.Context) {
-	defer wg.Done()
+func (i *Instance) summarizeJob(sctx context.Context) {
+	defer i.wg.Done()
 	now := time.Now().UTC()
 	tomorrow := now.AddDate(0, 0, 1).Truncate(dayDuration)
 	// Backfill the last 7 days (idempotent) so days the server was down still
 	// get summarized, then enforce retention on the raw hits.
-	for i := 1; i <= 7; i++ {
-		SummarizeTables(tomorrow.Add(-time.Duration(i) * dayDuration))
+	for j := 1; j <= 7; j++ {
+		i.SummarizeTables(tomorrow.Add(-time.Duration(j) * dayDuration))
 	}
-	purgeRawHits()
+	i.purgeRawHits()
 
 	// The dashboard reads top pages / breakdowns from the summary tables, so
 	// the current (still-accumulating) day would show 0 until the midnight
@@ -383,13 +426,13 @@ func summarizeJob(sctx context.Context) {
 	for {
 		select {
 		case t := <-todayTicker.C:
-			SummarizeTables(t.UTC().Truncate(dayDuration))
+			i.SummarizeTables(t.UTC().Truncate(dayDuration))
 		case <-midnight.C:
 			// Finalize yesterday, purge old raw hits, then settle into a
 			// steady 24h cadence (the 10-minute ticker keeps today current).
 			midnight.Reset(dayDuration)
-			SummarizeTables(time.Now().UTC().AddDate(0, 0, -1).Truncate(dayDuration))
-			purgeRawHits()
+			i.SummarizeTables(time.Now().UTC().AddDate(0, 0, -1).Truncate(dayDuration))
+			i.purgeRawHits()
 		case <-sctx.Done():
 			return
 		}
@@ -398,33 +441,36 @@ func summarizeJob(sctx context.Context) {
 
 // purgeRawHits deletes raw hits older than Config.RetentionDays (no-op when
 // 0). Summary tables are untouched — they stay small and drive the dashboard.
-func purgeRawHits() {
-	if Config.RetentionDays <= 0 {
+func (i *Instance) purgeRawHits() {
+	if i.Config.RetentionDays <= 0 {
 		return
 	}
-	cutoff := time.Now().AddDate(0, 0, -Config.RetentionDays).UnixMilli()
-	n, err := pool.Exec("DELETE FROM hits WHERE created_at < ?", cutoff)
+	cutoff := time.Now().AddDate(0, 0, -i.Config.RetentionDays).UnixMilli()
+	n, err := i.pool.Exec("DELETE FROM hits WHERE created_at < ?", cutoff)
 	if err != nil {
 		log.Println("Could not purge old hits", err)
 		return
 	}
 	if rows, _ := n.RowsAffected(); rows > 0 {
-		log.Printf("purged %d raw hits older than %d days", rows, Config.RetentionDays)
+		log.Printf("purged %d raw hits older than %d days", rows, i.Config.RetentionDays)
 	}
 }
 
-func SummarizeTables(date time.Time) {
+// SummarizeTables rolls up a day's raw hits into hits_summary and
+// named_counts. Idempotent: clears the day's rows first. Runs automatically
+// on a schedule (see summarizeJob); exported so operators can trigger it.
+func (i *Instance) SummarizeTables(date time.Time) {
 	dateUnix := date.Unix()
 
 	// Idempotent: clear any existing rows for this date before re-inserting.
-	if _, err := pool.Exec("DELETE FROM hits_summary WHERE date = ?", dateUnix); err != nil {
+	if _, err := i.pool.Exec("DELETE FROM hits_summary WHERE date = ?", dateUnix); err != nil {
 		log.Println("Could not clear hits_summary", err)
 	}
-	if _, err := pool.Exec("DELETE FROM named_counts WHERE date = ?", dateUnix); err != nil {
+	if _, err := i.pool.Exec("DELETE FROM named_counts WHERE date = ?", dateUnix); err != nil {
 		log.Println("Could not clear named_counts", err)
 	}
 
-	_, err := pool.Exec(`
+	_, err := i.pool.Exec(`
 		INSERT INTO hits_summary (path, query, title, response_time, time_on_page, is_bot, num, date)
 		SELECT path, query, title, cast(avg(response_time) as int), cast(avg(time_on_page) as int), is_bot, count(*) c, unixepoch(date(created_at/1000, 'unixepoch')) the_date
 		FROM hits
@@ -440,7 +486,7 @@ func SummarizeTables(date time.Time) {
 	var dayTotal struct {
 		Num int64 `db:"num"`
 	}
-	if err := pool.Get(&dayTotal,
+	if err := i.pool.Get(&dayTotal,
 		`SELECT count(*) as num FROM hits WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ?`,
 		dateUnix); err != nil {
 		log.Println("Could not count day hits", err)
@@ -457,7 +503,7 @@ func SummarizeTables(date time.Time) {
 			GROUP BY %s
 			HAVING c > %d
 	`, col, col, col, col, minCount)
-		_, err = pool.Exec(sql, dateUnix)
+		_, err = i.pool.Exec(sql, dateUnix)
 		if err != nil {
 			log.Println("Could not insert named_counts", col, err)
 		}
@@ -473,7 +519,7 @@ func SummarizeTables(date time.Time) {
 		GROUP BY wh, the_date
 		HAVING c > %d
 `, minCount)
-	_, err = pool.Exec(sql, dateUnix)
+	_, err = i.pool.Exec(sql, dateUnix)
 	if err != nil {
 		log.Println("Could not insert named_counts", "WxH", err)
 	}

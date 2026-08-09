@@ -14,7 +14,7 @@ import (
 // flusher doesn't drain the hit queue during tests. Returns a cleanup func.
 func testStart(t *testing.T) {
 	t.Helper()
-	if started {
+	if defaultInst.started {
 		Stop()
 	}
 	if err := Start(Configuration{
@@ -27,15 +27,62 @@ func testStart(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		Stop()
-		if pool != nil {
-			pool.Close()
+		if defaultInst.pool != nil {
+			defaultInst.pool.Close()
 		}
 	})
 }
 
 func drainHits() {
-	for len(hitQueue) > 0 {
-		<-hitQueue
+	for len(defaultInst.hitQueue) > 0 {
+		<-defaultInst.hitQueue
+	}
+}
+
+// TestMultipleInstances verifies two collectors can run in one process with
+// independent queues, pools, and databases — the multi-tenant prerequisite
+// the Instance refactor exists for.
+func TestMultipleInstances(t *testing.T) {
+	dir := t.TempDir()
+	a := &Instance{}
+	b := &Instance{}
+	start := func(inst *Instance, name string) {
+		t.Helper()
+		if err := inst.Start(Configuration{
+			HitBufferSize:   100,
+			PersistInterval: time.Hour, // don't flush in the background
+			DBPath:          dir + "/" + name + ".sqlite3",
+			GoalIDKey:       "hitID",
+		}); err != nil {
+			t.Fatalf("%s.Start: %v", name, err)
+		}
+	}
+	start(a, "a")
+	start(b, "b")
+	t.Cleanup(func() { a.Stop(); b.Stop() })
+
+	// Independent queues: a hit on each lands in its own instance's queue.
+	a.Record(httptest.NewRequest("GET", "/a", nil), RecordExtra{})
+	b.Record(httptest.NewRequest("GET", "/b", nil), RecordExtra{})
+	if len(a.hitQueue) != 1 || len(b.hitQueue) != 1 {
+		t.Fatalf("queues: a=%d b=%d, want 1 each", len(a.hitQueue), len(b.hitQueue))
+	}
+
+	// Independent pools and databases: flush each and confirm the rows landed
+	// in the right DB.
+	a.persistHits()
+	b.persistHits()
+	var ca, cb struct {
+		Num int64 `db:"num"`
+	}
+	if err := a.pool.Get(&ca, `SELECT count(*) as num FROM hits`); err != nil {
+		t.Fatalf("a query: %v", err)
+	}
+	if err := b.pool.Get(&cb, `SELECT count(*) as num FROM hits`); err != nil {
+		t.Fatalf("b query: %v", err)
+	}
+	if ca.Num != 1 || cb.Num != 1 {
+		t.Errorf("row counts: a=%d b=%d, want 1,1", ca.Num, cb.Num)
 	}
 }
 
@@ -48,7 +95,7 @@ func TestFlushOnBatchThreshold(t *testing.T) {
 
 	const n = 500 // exactly HitBufferSize/2, the flush threshold
 	for i := 0; i < n; i++ {
-		sendHit(hitQueue, Hit{ID: fmt.Sprintf("th-%d", i), Path: "/"})
+		defaultInst.sendHit(defaultInst.hitQueue, Hit{ID: fmt.Sprintf("th-%d", i), Path: "/"})
 	}
 
 	deadline := time.Now().Add(5 * time.Second)
@@ -56,7 +103,7 @@ func TestFlushOnBatchThreshold(t *testing.T) {
 		var c struct {
 			Num int64 `db:"num"`
 		}
-		if err := pool.Get(&c, `SELECT count(*) as num FROM hits`); err != nil {
+		if err := defaultInst.pool.Get(&c, `SELECT count(*) as num FROM hits`); err != nil {
 			t.Fatalf("Get: %v", err)
 		}
 		if c.Num == n {
@@ -67,8 +114,8 @@ func TestFlushOnBatchThreshold(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if len(hitQueue) != 0 {
-		t.Errorf("hitQueue still has %d hits after flush", len(hitQueue))
+	if len(defaultInst.hitQueue) != 0 {
+		t.Errorf("hitQueue still has %d hits after flush", len(defaultInst.hitQueue))
 	}
 }
 
@@ -114,7 +161,7 @@ func TestGoalMiddlewareRecordsOnce(t *testing.T) {
 	req := httptest.NewRequest("GET", "/", nil)
 	handler.ServeHTTP(rec, req)
 
-	if got := len(hitQueue); got != 1 {
+	if got := len(defaultInst.hitQueue); got != 1 {
 		t.Errorf("hitQueue len = %d, want 1 (recordOnce failed)", got)
 	}
 }
@@ -132,7 +179,7 @@ func TestGoalMiddlewareRecordsOnceOnWriteOnly(t *testing.T) {
 	req := httptest.NewRequest("GET", "/", nil)
 	handler.ServeHTTP(rec, req)
 
-	if got := len(hitQueue); got != 1 {
+	if got := len(defaultInst.hitQueue); got != 1 {
 		t.Errorf("hitQueue len = %d, want 1", got)
 	}
 }
@@ -150,7 +197,7 @@ func TestGoalMiddlewareNextFilterSkipsRecording(t *testing.T) {
 	req := httptest.NewRequest("GET", "/", nil)
 	handler.ServeHTTP(rec, req)
 
-	if got := len(hitQueue); got != 0 {
+	if got := len(defaultInst.hitQueue); got != 0 {
 		t.Errorf("hitQueue len = %d, want 0 (Next filter should skip)", got)
 	}
 	// Header should NOT be set when filtered.
