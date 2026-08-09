@@ -109,7 +109,9 @@ func ipFor(r *http.Request, hashIPs bool) string {
 }
 
 // cleanQuery applies the instance's StripSensitiveQuery setting.
-func (i *Instance) cleanQuery(raw string) string { return cleanQuery(raw, i.Config.StripSensitiveQuery) }
+func (i *Instance) cleanQuery(raw string) string {
+	return cleanQuery(raw, i.Config.StripSensitiveQuery)
+}
 
 // cleanReferer applies the instance's StripSensitiveQuery setting.
 func (i *Instance) cleanReferer(raw string) string {
