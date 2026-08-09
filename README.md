@@ -48,6 +48,8 @@ go run ./cmd/server -addr=:8080 -db=goal.sqlite3
 
 ## Using the middleware in your Go app
 
+The package-level API (`goal.Start`, `goal.Record`, `goal.GoalMiddleware`) operates on a single default collector — enough for one site per process:
+
 ```go
 import "github.com/sandro/goal"
 
@@ -63,6 +65,60 @@ func main() {
     http.ListenAndServe(":8080", goal.GoalMiddleware()(handler))
 }
 ```
+
+### Multiple collectors in one process (Instance API)
+
+For multi-tenancy — one collector per site in a single binary — create an `Instance` per site. Each has its own config, database pool, hit queues, and background goroutines:
+
+```go
+import "github.com/sandro/goal"
+
+func main() {
+    sites := []goal.Configuration{
+        {DBPath: "site-a.sqlite3", GoalIDKey: "hitID", StripSensitiveQuery: true},
+        {DBPath: "site-b.sqlite3", GoalIDKey: "hitID", StripSensitiveQuery: true},
+    }
+
+    var instances []*goal.Instance
+    for _, cfg := range sites {
+        inst := &goal.Instance{}
+        if err := inst.Start(cfg); err != nil {
+            log.Fatal(err)
+        }
+        defer inst.Stop()
+        instances = append(instances, inst)
+    }
+
+    // Middleware per instance; pass the instance so hits go to its queue.
+    mux := http.NewServeMux()
+    mux.Handle("/a/", goal.GoalMiddleware(goal.GoalMiddlewareConfig{
+        Instance: instances[0],
+    })(siteAHandler))
+    mux.Handle("/b/", goal.GoalMiddleware(goal.GoalMiddlewareConfig{
+        Instance: instances[1],
+    })(siteBHandler))
+
+    http.ListenAndServe(":8080", mux)
+}
+```
+
+The beacon collector, middleware, and Fiber middleware each accept the instance via their config (`CollectorConfig.Instance`, `GoalMiddlewareConfig.Instance`, `FiberConfig.Instance`); nil means the package-level default. The self-hosted `Server` owns its own instance internally.
+
+### Fiber apps
+
+The Fiber middleware lives in a nested module so `gofiber` and `fasthttp` stay out of the root module's dependency graph:
+
+```go
+import (
+    "github.com/gofiber/fiber/v2"
+    goalfiber "github.com/sandro/goal/fiber"
+)
+
+app := fiber.New()
+app.Use(goalfiber.NewFiberMiddleware(goalfiber.FiberConfig{}))
+```
+
+It is a separate module (`goal/fiber/` has its own go.mod); `go get github.com/sandro/goal/fiber` after both are published, or add a `replace` for local development.
 
 The middleware sets an `X-Goal-Hit` response header and a short-lived `_goal_hit` cookie. The embedded `goal.js` beacon POSTs browser-side data (title, time on page, viewport) to `/api/hit` on `visibilitychange`/`pagehide`. The beacon also works standalone on static sites — if the middleware never set the cookie it generates its own hit ID, and sends a `_goal_vid` visitor cookie so uniques are counted across pages.
 
@@ -105,8 +161,13 @@ The dashboard is at `/dashboard`. It shows:
 
 - **Collector**: `GoalMiddleware` records hits server-side via a buffered background flusher. The JS beacon supplements with browser-side data.
 - **Storage**: `Store` interface backed by `SQLiteStore` (go-sqlite-lite with statement caching). A future hosted version will implement the same interface with Postgres.
+- **Instances**: `Instance` encapsulates one collector (config, DB pool, queues, background goroutines). The package-level `Start`/`Record` API is a thin wrapper over a default instance; the hosted multi-tenant server runs one instance per site, swaps storage via the `Store` interface, and layers on a site registry and billing.
 - **Dashboard**: Client-side rendered with Coup (JS) and Grit (CSS). All assets embedded in the binary via `embed.FS`.
 - **Migrations**: Run automatically on startup via imigrate (embedded SQL files).
+
+## Standalone vs hosted
+
+goal is a standalone, single-tenant deployable: one server, one site, one SQLite file. Multi-tenancy is deliberately not built into the binary. The planned hosted product is a separate binary in its own repo that *imports this module* (not a fork), so bug fixes here land there for free — it reuses the collector, middleware, and stats aggregation, runs one `Instance` per site, and layers on a site registry, per-site API keys (the collector already has a `Sites` tenancy hook), Redis rate limiting, and billing. The Fiber middleware is a nested module (`goal/fiber`) so it can be imported without pulling gofiber into the hosted server.
 
 ## Testing
 
