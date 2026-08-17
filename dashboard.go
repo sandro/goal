@@ -2,6 +2,8 @@ package goal
 
 import (
 	_ "embed"
+	"crypto/sha1"
+	"fmt"
 	"net/http"
 )
 
@@ -45,9 +47,19 @@ func DashboardMux() *http.ServeMux {
 	})
 
 	serveStatic := func(path string, content []byte, contentType string) {
+		etag := fmt.Sprintf(`"%x"`, sha1.Sum(content)) // content-addressed: new bundle → new ETag → browser refetches
 		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", contentType)
-			w.Header().Set("Cache-Control", "public, max-age=3600")
+			// no-cache, not max-age: these files are embedded at build time
+			// with no version in the URL, so a long TTL leaves browsers
+			// stuck on stale bundles after an upgrade. Revalidate each load
+			// against the ETag; unchanged content returns 304.
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("ETag", etag)
+			if r.Header.Get("If-None-Match") == etag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
 			_, _ = w.Write(content)
 		})
 	}

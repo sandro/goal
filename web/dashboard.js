@@ -92,7 +92,7 @@ function setAutoRefresh(on) {
 
 class RangeSelector extends CoupElement {
   static tag = 'range-selector'
-  static subscribe = { statsStore: ['range', 'autoRefresh'] }
+  static subscribe = [statsStore]
 
   template() {
     const current = statsStore.state.range
@@ -129,7 +129,7 @@ RangeSelector.define()
 
 class CustomRangePicker extends CoupElement {
   static tag = 'custom-range-picker'
-  static subscribe = { statsStore: ['range', 'customStart', 'customEnd'] }
+  static subscribe = [statsStore]
 
   template() {
     if (statsStore.state.range !== 'custom') return html``
@@ -186,7 +186,7 @@ function fmtDuration(ms) {
 
 class SummaryRow extends CoupElement {
   static tag = 'summary-row'
-  static subscribe = { statsStore: ['loading', 'stats', 'error'] }
+  static subscribe = [statsStore]
 
   template() {
     const { loading, stats, error } = statsStore.state
@@ -198,13 +198,13 @@ class SummaryRow extends CoupElement {
     const botPct = stats.TotalHits ? (stats.BotHits / stats.TotalHits * 100) : 0
     return html`
       <div class="grid grid-auto gap-md">
-        <stat-card label="Total Hits" .value=${fmt(stats.TotalHits)}></stat-card>
-        <stat-card label="Unique Visitors" .value=${fmt(stats.UniqueVisitors)}></stat-card>
-        <stat-card label="Bot Hits" .value=${fmt(stats.BotHits)}
-          hint="${botPct.toFixed(1)}% of total"></stat-card>
-        <stat-card label="Avg Time on Page" .value=${fmtDuration(stats.AvgTimeOnPage)}></stat-card>
-        <stat-card label="Bounce Rate" .value=${stats.BounceRate ? stats.BounceRate.toFixed(1) + '%' : '—'}
-          hint="single-page visits"></stat-card>
+        <stat-card .label=${'Total Hits'} .value=${fmt(stats.TotalHits)}></stat-card>
+        <stat-card .label=${'Unique Visitors'} .value=${fmt(stats.UniqueVisitors)}></stat-card>
+        <stat-card .label=${'Bot Hits'} .value=${fmt(stats.BotHits)}
+          .hint=${botPct.toFixed(1) + '% of total'}></stat-card>
+        <stat-card .label=${'Avg Time on Page'} .value=${fmtDuration(stats.AvgTimeOnPage)}></stat-card>
+        <stat-card .label=${'Bounce Rate'} .value=${stats.BounceRate ? stats.BounceRate.toFixed(1) + '%' : '—'}
+          .hint=${'single-page visits'}></stat-card>
       </div>
     `
   }
@@ -215,7 +215,7 @@ SummaryRow.define()
 
 class TimeseriesChart extends CoupElement {
   static tag = 'timeseries-chart'
-  static subscribe = { statsStore: ['loading', 'timeseries'] }
+  static subscribe = [statsStore]
 
   template() {
     const { loading, timeseries } = statsStore.state
@@ -289,7 +289,7 @@ TimeseriesChart.define()
 
 class TopPaths extends CoupElement {
   static tag = 'top-paths'
-  static subscribe = { statsStore: ['loading', 'stats', 'drillPath'] }
+  static subscribe = [statsStore]
 
   template() {
     const { loading, stats, drillPath } = statsStore.state
@@ -326,7 +326,7 @@ TopPaths.define()
 // automatically render path-filtered data when drillPath is set.
 class PathDetail extends CoupElement {
   static tag = 'path-detail'
-  static subscribe = { statsStore: ['drillPath', 'loading', 'stats'] }
+  static subscribe = [statsStore]
 
   template() {
     const { drillPath, stats } = statsStore.state
@@ -356,15 +356,15 @@ class PathDetail extends CoupElement {
         <timeseries-chart></timeseries-chart>
 
         <section class="grid grid-2 gap-lg">
-          <breakdown-panel type="browser" title="Browsers"></breakdown-panel>
-          <breakdown-panel type="os" title="Operating Systems"></breakdown-panel>
+          <breakdown-panel .type=${"browser"} .title=${"Browsers"}></breakdown-panel>
+          <breakdown-panel .type=${"os"} .title=${"Operating Systems"}></breakdown-panel>
         </section>
         <section class="grid grid-2 gap-lg">
-          <breakdown-panel type="referer" title="Referers"></breakdown-panel>
+          <breakdown-panel .type=${"referer"} .title=${"Referers"}></breakdown-panel>
           <device-panel></device-panel>
         </section>
         <section>
-          <breakdown-panel type="WxH" title="Screen Sizes"></breakdown-panel>
+          <breakdown-panel .type=${"WxH"} .title=${"Screen Sizes"}></breakdown-panel>
         </section>
       </div>
     `
@@ -377,7 +377,7 @@ PathDetail.define()
 class BreakdownPanel extends CoupElement {
   static tag = 'breakdown-panel'
   static props = { type: String, title: String }
-  static subscribe = { statsStore: 'stats' }
+  static subscribe = [statsStore]
 
   template() {
     const stats = statsStore.state.stats
@@ -412,7 +412,7 @@ BreakdownPanel.define()
 
 class DevicePanel extends CoupElement {
   static tag = 'device-panel'
-  static subscribe = { statsStore: ['loading', 'stats'] }
+  static subscribe = [statsStore]
 
   template() {
     const { loading, stats } = statsStore.state
@@ -448,7 +448,7 @@ DevicePanel.define()
 
 class GoalDashboard extends CoupElement {
   static tag = 'goal-dashboard'
-  static subscribe = { statsStore: ['loading', 'error', 'drillPath'] }
+  static subscribe = [statsStore]
 
   connected() {
     fetchStats()
@@ -480,17 +480,17 @@ class GoalDashboard extends CoupElement {
           </section>
 
           <section class="grid grid-2 gap-lg">
-            <breakdown-panel type="browser" title="Browsers"></breakdown-panel>
-            <breakdown-panel type="os" title="Operating Systems"></breakdown-panel>
+            <breakdown-panel .type=${"browser"} .title=${"Browsers"}></breakdown-panel>
+            <breakdown-panel .type=${"os"} .title=${"Operating Systems"}></breakdown-panel>
           </section>
 
           <section class="grid grid-2 gap-lg">
-            <breakdown-panel type="referer" title="Referers"></breakdown-panel>
+            <breakdown-panel .type=${"referer"} .title=${"Referers"}></breakdown-panel>
             <device-panel></device-panel>
           </section>
 
           <section>
-            <breakdown-panel type="WxH" title="Screen Sizes"></breakdown-panel>
+            <breakdown-panel .type=${"WxH"} .title=${"Screen Sizes"}></breakdown-panel>
           </section>
         ` : html``}
 

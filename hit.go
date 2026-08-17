@@ -3,7 +3,6 @@ package goal
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"strings"
 )
 
 type Hit struct {
@@ -30,11 +29,14 @@ func GenHitID() string {
 	const size = 10
 	// 8 random bytes → 11 base64 chars, sliced to 10 → ~58 bits of entropy.
 	// Unpredictable (not timestamp-derived) so hit IDs can't be enumerated.
+	// RawURLEncoding: no padding and no +/ characters, so the length is
+	// always 11 — a fixed [:size] slice can never run short. (The previous
+	// version stripped +/ from StdEncoding output, which shortened the
+	// string by a variable amount and panicked on short random draws.)
 	var buf [8]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		panic("crypto/rand failed: " + err.Error())
 	}
-	b64 := base64.StdEncoding.EncodeToString(buf[:])
-	b64 = strings.NewReplacer("+", "", "/", "").Replace(b64)
+	b64 := base64.RawURLEncoding.EncodeToString(buf[:])
 	return b64[:size]
 }
