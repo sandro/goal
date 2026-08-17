@@ -1,10 +1,13 @@
 package goal
 
 import (
-	_ "embed"
 	"crypto/sha1"
+	_ "embed"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 )
 
 //go:embed web/coup.bundle.js
@@ -22,72 +25,140 @@ var dashboardJS []byte
 //go:embed web/dashboard.css
 var dashboardCSS []byte
 
-// DashboardMux returns a ServeMux serving the self-hosted dashboard UI.
-// No auth — intended for single-user self-host behind a proxy/firewall.
+// DashboardMux returns a ServeMux serving the dashboard UI at basePath. The
+// consumer chooses the mount path — the mux claims nothing at "/", so it can
+// be embedded under an existing app without colliding with the app's root.
+// No auth — protect it yourself (e.g. requireToken in ComposeMux).
 //
-// Routes:
+// basePath is normalized: a leading "/" is added if missing and a trailing
+// "/" is stripped, so "dashboard", "/dashboard" and "/dashboard/" all mean
+// the same mount. Use "/" for a root mount.
 //
-//	GET /         → redirect to /dashboard
-//	GET /dashboard       → dashboard.html
-//	GET /dashboard/app.js  → dashboard.js (coup app)
-//	GET /dashboard/app.css → dashboard.css
-//	GET /dashboard/coup.js → coup.bundle.js
-//	GET /dashboard/grit.css → grit.min.css
-func DashboardMux() *http.ServeMux {
-	mux := http.NewServeMux()
-
-	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/dashboard", http.StatusFound)
-	})
-
-	mux.HandleFunc("GET /dashboard", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(dashboardHTML)
-	})
-
-	serveStatic := func(path string, content []byte, contentType string) {
-		etag := fmt.Sprintf(`"%x"`, sha1.Sum(content)) // content-addressed: new bundle → new ETag → browser refetches
-		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", contentType)
-			// no-cache, not max-age: these files are embedded at build time
-			// with no version in the URL, so a long TTL leaves browsers
-			// stuck on stale bundles after an upgrade. Revalidate each load
-			// against the ETag; unchanged content returns 304.
-			w.Header().Set("Cache-Control", "no-cache")
-			w.Header().Set("ETag", etag)
-			if r.Header.Get("If-None-Match") == etag {
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-			_, _ = w.Write(content)
-		})
+// assetsDir is an optional dev-mode override. When non-empty, the dashboard
+// web assets (dashboard.html/js/css, coup.bundle.js, grit.min.css) are read
+// from that directory on each request instead of the go:embed'd copies, so
+// edits are visible without a rebuild. In production leave it empty to serve
+// the embedded assets.
+//
+// Routes (basePath is "/dashboard" in the examples):
+//
+//	GET /dashboard           → dashboard.html (asset links rewritten to basePath)
+//	GET /dashboard/{file}    → one of app.js, app.css, coup.js, grit.css; 404 for anything else
+func DashboardMux(basePath string, assetsDir ...string) *http.ServeMux {
+	base := normalizeBasePath(basePath)
+	assets := ""
+	if len(assetsDir) > 0 {
+		assets = assetsDir[0]
 	}
 
-	serveStatic("/dashboard/app.js", dashboardJS, "application/javascript")
-	serveStatic("/dashboard/app.css", dashboardCSS, "text/css")
-	serveStatic("/dashboard/coup.js", coupBundle, "application/javascript")
-	serveStatic("/dashboard/grit.css", gritCSS, "text/css")
+	// load returns the embedded copy, or the on-disk override when assetsDir
+	// is set (dev mode). Disk reads are cheap and uncached — the point of the
+	// override is to see edits immediately, so files are read per request.
+	load := func(name string, embedded []byte) []byte {
+		if assets == "" {
+			return embedded
+		}
+		if b, err := os.ReadFile(filepath.Join(assets, name)); err == nil {
+			return b
+		}
+		return embedded // missing override: fall back to the embed
+	}
+
+	// The embedded HTML links to assets with absolute /dashboard/ paths;
+	// rewrite them to the actual mount point so the page works wherever it
+	// is served. When basePath == "/dashboard" the replace is a no-op.
+	rewrite := func(html []byte) []byte {
+		if base == "/dashboard" {
+			return html
+		}
+		return []byte(strings.ReplaceAll(string(html), "/dashboard/", base+"/"))
+	}
+
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET "+base, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(rewrite(load("dashboard.html", dashboardHTML)))
+	})
+
+	// Static dashboard assets. {file} is the Go 1.22+ path wildcard; we map
+	// only the known files and 404 everything else.
+	static := map[string]struct {
+		file        string
+		embedded    []byte
+		contentType string
+	}{
+		"app.js":   {"dashboard.js", dashboardJS, "application/javascript"},
+		"app.css":  {"dashboard.css", dashboardCSS, "text/css"},
+		"coup.js":  {"coup.bundle.js", coupBundle, "application/javascript"},
+		"grit.css": {"grit.min.css", gritCSS, "text/css"},
+	}
+	mux.HandleFunc("GET "+base+"/{file}", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("file")
+		asset, ok := static[name]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		content := asset.embedded
+		if assets != "" {
+			if b, err := os.ReadFile(filepath.Join(assets, asset.file)); err == nil {
+				content = b
+			}
+		}
+		// Content-addressed ETag: a new bundle changes the tag, so a browser
+		// refetches after an upgrade; unchanged content returns 304.
+		etag := fmt.Sprintf(`"%x"`, sha1.Sum(content))
+		w.Header().Set("Content-Type", asset.contentType)
+		// no-cache, not max-age: these files are embedded at build time with
+		// no version in the URL, so a long TTL leaves browsers stuck on stale
+		// bundles after an upgrade. Revalidate each load against the ETag.
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("ETag", etag)
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		_, _ = w.Write(content)
+	})
 
 	return mux
 }
 
+// normalizeBasePath makes basePath a well-formed mount prefix: guaranteed
+// leading "/", no trailing "/". Returns "/" for "" or "/".
+func normalizeBasePath(basePath string) string {
+	base := basePath
+	if !strings.HasPrefix(base, "/") {
+		base = "/" + base
+	}
+	return strings.TrimRight(base, "/")
+}
+
 // ComposeMux combines the collector mux (beacon + stats API + goal.js) and
-// the dashboard mux into a single ServeMux. The collector takes /api/* and
-// /goal.js; the dashboard takes / and /dashboard/*. This is the single mux
-// a self-hosted server serves.
+// the dashboard mux into a single ServeMux for a self-hosted server. The
+// collector takes /api/* and /goal.js; the dashboard takes {basePath}/* and
+// "/" redirects to it (the self-host owns the root). The dashboard must have
+// been built with the same basePath.
 //
 // token, when non-empty, protects the dashboard and the stats endpoints with
 // HTTP Basic auth (token as password). The beacon endpoint /api/hit stays
 // public — it's the collector.
-func ComposeMux(collector, dashboard *http.ServeMux, token string) *http.ServeMux {
+func ComposeMux(collector, dashboard *http.ServeMux, token, basePath string) *http.ServeMux {
 	top := http.NewServeMux()
 	// Collector routes: exact-match the API paths and the beacon snippet.
 	top.Handle("POST /api/hit", collector)
 	top.Handle("GET /api/stats", requireToken(token, collector))
 	top.Handle("GET /api/timeseries", requireToken(token, collector))
 	top.Handle("GET /goal.js", collector)
-	// Dashboard routes.
+	// Dashboard routes. "/" redirects to the dashboard for standalone hosts.
+	base := normalizeBasePath(basePath)
+	if base != "/" {
+		top.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, base, http.StatusFound)
+		})
+	}
 	top.Handle("/", requireToken(token, dashboard))
 	return top
 }

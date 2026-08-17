@@ -35,6 +35,14 @@ type ServerConfig struct {
 	// RetentionDays keeps raw hits for N days (0 = keep forever). Summary
 	// tables are always kept.
 	RetentionDays int
+	// DashboardPath is the mount point for the dashboard UI (default
+	// "/dashboard"). The collector, beacon and goal.js stay at their fixed
+	// /api/* and /goal.js paths.
+	DashboardPath string
+	// AssetsDir, when set, serves the dashboard web assets from this
+	// directory at runtime instead of the go:embed'd copies — dev only, so
+	// dashboard edits don't need a rebuild. Leave empty in production.
+	AssetsDir string
 }
 
 // DefaultServerConfig returns sensible defaults for a self-hosted server.
@@ -119,8 +127,8 @@ func (s *Server) Start() error {
 		Secure:   s.cfg.Secure,
 		Instance: s.inst,
 	})
-	dashboard := DashboardMux()
-	mux := ComposeMux(collector, dashboard, s.cfg.Token)
+	dashboard := DashboardMux(s.cfg.DashboardPath, s.cfg.AssetsDir)
+	mux := ComposeMux(collector, dashboard, s.cfg.Token, s.cfg.DashboardPath)
 
 	s.httpd = &http.Server{
 		Addr:              s.cfg.Addr,
@@ -130,7 +138,7 @@ func (s *Server) Start() error {
 
 	ln := log.New(log.Writer(), "goal: ", log.LstdFlags)
 	go func() {
-		ln.Printf("listening on %s (dashboard at http://localhost%s/dashboard)", s.cfg.Addr, s.cfg.Addr)
+		ln.Printf("listening on %s (dashboard at http://localhost%s%s)", s.cfg.Addr, s.cfg.Addr, s.cfg.DashboardPath)
 		if err := s.httpd.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			ln.Println("HTTP server error:", err)
 		}
