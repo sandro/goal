@@ -49,11 +49,12 @@ type QueryOptions struct {
 // Totals are the headline numbers for a window. Kept separate from Stats so
 // the previous window can be reported without its breakdowns.
 type Totals struct {
-	TotalHits      int64
-	UniqueVisitors int64
-	Sessions       int64
-	AvgTimeOnPage  int64   // ms, 0 if no data
-	BounceRate     float64 // 0-100, share of sessions with a single page view
+	TotalHits       int64
+	UniqueVisitors  int64
+	Sessions        int64
+	AvgTimeOnPage   int64   // ms, 0 if no data
+	AvgResponseTime int64   // ms, server handler latency, 0 if no data
+	BounceRate      float64 // 0-100, share of sessions with a single page view
 }
 
 // Stats holds aggregated analytics for a date range, returned by QueryStats.
@@ -82,6 +83,9 @@ type PathCount struct {
 	// case-insensitively but does not fold snake_case, so an untagged field
 	// silently scans as zero.
 	AvgTimeOnPage int64 `db:"avg_time_on_page"`
+	// AvgResponseTime is the mean server handler latency for this path in ms,
+	// 0 if none. Distinct from AvgTimeOnPage, which is the browser's dwell time.
+	AvgResponseTime int64 `db:"avg_response_time"`
 	// BounceRate is the share of this path's sessions that ended after one
 	// page view, 0-100.
 	BounceRate float64 `db:"bounce_rate"`
@@ -249,7 +253,11 @@ func summarizeTables(pool *slite.DBPool, date time.Time) error {
 					-- viewed this page and then another one did not bounce.
 					count(DISTINCT CASE WHEN ss.c = 1
 						THEN s.visitor_id || char(0) || s.sess END) AS bounces,
-					cast(coalesce(avg(CASE WHEN s.time_on_page > 0 THEN s.time_on_page END), 0) AS int) AS avg_time_on_page
+					cast(coalesce(avg(CASE WHEN s.time_on_page > 0 THEN s.time_on_page END), 0) AS int) AS avg_time_on_page,
+					-- Handler latency, independent of the browser's dwell time:
+					-- response_time is stamped by the middleware and is always
+					-- > 0 for server-recorded hits, 0 for beacon-only rows.
+					cast(coalesce(avg(CASE WHEN s.response_time > 0 THEN s.response_time END), 0) AS int) AS avg_response_time
 				FROM sessioned s
 				LEFT JOIN sess_span ss ON ss.visitor_id = s.visitor_id AND ss.sess = s.sess
 				GROUP BY s.path, s.is_bot
@@ -259,8 +267,8 @@ func summarizeTables(pool *slite.DBPool, date time.Time) error {
 					row_number() OVER (PARTITION BY path, is_bot ORDER BY created_at DESC) AS rn
 				FROM day WHERE title != ''
 			)
-			INSERT INTO daily_paths (date, path, is_bot, num, visitors, sessions, bounces, avg_time_on_page, title)
-			SELECT ?, p.path, p.is_bot, p.num, p.visitors, p.sessions, p.bounces, p.avg_time_on_page,
+			INSERT INTO daily_paths (date, path, is_bot, num, visitors, sessions, bounces, avg_time_on_page, avg_response_time, title)
+			SELECT ?, p.path, p.is_bot, p.num, p.visitors, p.sessions, p.bounces, p.avg_time_on_page, p.avg_response_time,
 				coalesce((SELECT title FROM titles t WHERE t.path = p.path AND t.is_bot = p.is_bot AND t.rn = 1), '')
 			FROM per_path p
 		`, dayStartMs, dayEndMs, dateUnix); err != nil {
@@ -417,6 +425,7 @@ func (s *SQLiteStore) QueryStats(start, end time.Time, opts QueryOptions) (*Stat
 					ORDER BY d2.date DESC LIMIT 1), '') as title,
 				sum(d.num) as num, sum(d.visitors) as visitors, sum(d.sessions) as sessions,
 				cast(sum(d.avg_time_on_page * d.num) / max(sum(d.num), 1) as int) as avg_time_on_page,
+				cast(sum(d.avg_response_time * d.num) / max(sum(d.num), 1) as int) as avg_response_time,
 				cast(sum(d.bounces) as real) / max(sum(d.sessions), 1) * 100 as bounce_rate
 			 FROM daily_paths d
 			 WHERE d.date >= ? AND d.date < ?`+humanSummary+`
@@ -595,6 +604,15 @@ func (s *SQLiteStore) totals(startMs, endMs int64, filter string, filterArgs []i
 		return t, err
 	}
 	t.AvgTimeOnPage = avg.Num
+
+	// Avg handler latency (only hits the middleware stamped, i.e. > 0).
+	var resp countRow
+	if err := s.pool.Get(&resp,
+		`SELECT cast(avg(response_time) as int) as num FROM hits
+		 WHERE created_at >= ? AND created_at < ? AND response_time > 0`+filter, args...); err != nil {
+		return t, err
+	}
+	t.AvgResponseTime = resp.Num
 	return t, nil
 }
 

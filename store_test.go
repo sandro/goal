@@ -653,3 +653,47 @@ func TestQueryStatsByPathRollupFields(t *testing.T) {
 		t.Errorf("/about BounceRate = %.1f, want 100", about.BounceRate)
 	}
 }
+
+func TestResponseTimeRollup(t *testing.T) {
+	store := testStore(t)
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	base := today.Add(time.Hour).UnixMilli()
+
+	// /slow: three handler hits at 300/300/300ms; /fast: one at 20ms.
+	// A beacon-only hit (response_time 0) must not drag a path's average down.
+	for i, h := range []Hit{
+		{ID: "s1", Path: "/slow", VisitorID: "v1", ResponseTime: 300, CreatedAt: base},
+		{ID: "s2", Path: "/slow", VisitorID: "v1", ResponseTime: 300, CreatedAt: base + 1000},
+		{ID: "s3", Path: "/slow", VisitorID: "v1", ResponseTime: 300, CreatedAt: base + 2000},
+		{ID: "f1", Path: "/fast", VisitorID: "v2", ResponseTime: 20, CreatedAt: base},
+		{ID: "b1", Path: "/fast", VisitorID: "v3", ResponseTime: 0, CreatedAt: base},
+	} {
+		if err := store.InsertHit(h); err != nil {
+			t.Fatalf("InsertHit %d: %v", i, err)
+		}
+	}
+	if err := store.Summarize(today); err != nil {
+		t.Fatalf("Summarize: %v", err)
+	}
+
+	stats, err := store.QueryStats(today, today.Add(24*time.Hour), QueryOptions{})
+	if err != nil {
+		t.Fatalf("QueryStats: %v", err)
+	}
+	byPath := map[string]PathCount{}
+	for _, p := range stats.ByPath {
+		byPath[p.Path] = p
+	}
+	if got := byPath["/slow"].AvgResponseTime; got != 300 {
+		t.Errorf("/slow AvgResponseTime = %d, want 300", got)
+	}
+	// The 0ms beacon row is excluded from the mean, so /fast stays at 20.
+	if got := byPath["/fast"].AvgResponseTime; got != 20 {
+		t.Errorf("/fast AvgResponseTime = %d, want 20 (beacon-only row must not dilute)", got)
+	}
+	// Headline totals read raw hits and cover the same rows.
+	if stats.AvgResponseTime != 230 {
+		t.Errorf("AvgResponseTime = %d, want 230 (mean of 300,300,300,20)", stats.AvgResponseTime)
+	}
+}
