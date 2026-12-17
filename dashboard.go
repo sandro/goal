@@ -22,6 +22,13 @@ var dashboardJS []byte
 //go:embed web/dashboard.css
 var dashboardCSS []byte
 
+// countries.json is a simplified Natural Earth 110m country outline keyed by
+// ISO 3166-1 alpha-2 (same code the geo database stores), drawn as the map
+// behind the country breakdown. Public domain (Natural Earth).
+//
+//go:embed web/countries.json
+var countriesJSON []byte
+
 // DashboardMux returns a ServeMux serving the dashboard UI at basePath. The
 // consumer chooses the mount path — the mux claims nothing at "/", so it can
 // be embedded under an existing app without colliding with the app's root.
@@ -94,9 +101,10 @@ func DashboardMux(basePath string, assetsDir ...string) *http.ServeMux {
 		embedded    []byte
 		contentType string
 	}{
-		"app.js":  {"dashboard.js", dashboardJS, "application/javascript"},
-		"app.css": {"dashboard.css", dashboardCSS, "text/css"},
-		"coup.js": {"coup.bundle.js", coupBundle, "application/javascript"},
+		"app.js":         {"dashboard.js", dashboardJS, "application/javascript"},
+		"app.css":        {"dashboard.css", dashboardCSS, "text/css"},
+		"coup.js":        {"coup.bundle.js", coupBundle, "application/javascript"},
+		"countries.json": {"countries.json", countriesJSON, "application/json"},
 	}
 	mux.HandleFunc(assetPattern, func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("file")

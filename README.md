@@ -45,6 +45,7 @@ go run ./cmd/server -addr=:8080 -db=goal.sqlite3
 | `-trust-proxy`      | `false`          | Trust `X-Forwarded-For`/`X-Real-IP`/`True-Client-IP` — only behind your own reverse proxy |
 | `-hash-ip`          | `false`          | Store daily-salted hashes of visitor IPs instead of raw IPs           |
 | `-retention-days`   | `0`              | Delete raw hits older than N days (`0` = keep forever; summaries kept) |
+| `-geoip`            | *(empty)*        | Path to a MaxMind-format (MMDB) country database; empty disables country lookup |
 
 ## Using the middleware in your Go app
 
@@ -140,20 +141,24 @@ For cross-origin collection (beacon from a different domain than the collector),
 
 The dashboard is at `/dashboard`. It shows:
 
-- **Summary cards**: total hits, unique visitors, bot %, avg time on page, bounce rate
-- **Time-series chart**: hits over time (hourly for short ranges, daily for long)
-- **Top pages**: most-viewed paths with hit counts
-- **Breakdowns**: browsers, operating systems, referers, devices (mobile/tablet/desktop), screen sizes
+- **Summary cards**: page views, unique visitors, sessions, avg time on page, bounce rate — each with a delta against the previous equal-length window
+- **Time-series chart**: hits over time (hourly from raw hits for short ranges, daily from the rollups for long)
+- **Top pages**: most-viewed paths with visitors, sessions, avg time and bounce rate; click a row to drill into that page's own numbers
+- **Map**: world choropleth shaded by visitors per country (needs `-geoip`; empty without it)
+- **Breakdowns**: referers, countries, devices (mobile/tablet/desktop), screen sizes, pixel ratio, query strings, browsers, operating systems, user agents
+- **Bot toggle**: humans only by default; tick "include bots" to see crawler traffic, which is recorded and flagged rather than dropped
 - **Date ranges**: preset (Today / 24h / 7d / 30d) or custom date picker
 - **Auto-refresh**: toggle to poll every 30 seconds
+
+Sessions are a 30-minute inactivity window per visitor: a hit continues the visitor's session if it lands within 30 minutes of the previous one, and a bounce is a session with a single hit. The middleware sets a sliding `_goal_sid` cookie; the beacon sends its ID too, and the rollup derives sessions from the hit stream so the numbers match whether or not the beacon fired.
 
 ## API
 
 | Endpoint              | Method | Description                          |
 |-----------------------|--------|--------------------------------------|
 | `/api/hit`            | POST   | Beacon collector (from goal.js)      |
-| `/api/stats`           | GET    | Aggregated stats JSON (`start`/`end` RFC3339 params) |
-| `/api/timeseries`     | GET    | Time-series buckets (`start`/`end` params, auto-selects hourly/daily) |
+| `/api/stats`           | GET    | Aggregated stats JSON (`start`/`end` RFC3339 params; optional `path` for a single page, `exclude_bots=true`) |
+| `/api/timeseries`     | GET    | Time-series buckets (`start`/`end` params, auto-selects hourly/daily; same `path`/`exclude_bots` filters) |
 | `/goal.js`            | GET    | Embedded JS beacon snippet          |
 | `/dashboard`          | GET    | Dashboard HTML                      |
 
@@ -162,7 +167,7 @@ The dashboard is at `/dashboard`. It shows:
 - **Collector**: `GoalMiddleware` records hits server-side via a buffered background flusher. The JS beacon supplements with browser-side data.
 - **Storage**: `Store` interface backed by `SQLiteStore` (go-sqlite-lite with statement caching). A future hosted version will implement the same interface with Postgres.
 - **Instances**: `Instance` encapsulates one collector (config, DB pool, queues, background goroutines). The package-level `Start`/`Record` API is a thin wrapper over a default instance; the hosted multi-tenant server runs one instance per site, swaps storage via the `Store` interface, and layers on a site registry and billing.
-- **Dashboard**: Client-side rendered with Coup (JS) and Grit (CSS). All assets embedded in the binary via `embed.FS`.
+- **Dashboard**: Client-side rendered with Coup (JS); the stylesheet is plain CSS with light/dark variables. All assets — including `countries.json`, the simplified country outlines for the map — are embedded in the binary via `embed.FS`.
 - **Migrations**: Run automatically on startup via imigrate (embedded SQL files).
 
 ## Standalone vs hosted
@@ -180,5 +185,10 @@ go test -race ./...
 - **HTTPS**: Use the `-secure` flag when running behind HTTPS (TLS-terminating reverse proxy) so cookies are set with the Secure flag.
 - **Reverse proxy**: Put goal behind nginx/Caddy for TLS. The beacon endpoint handles CORS with `Access-Control-Allow-Origin` echoing the request Origin (plus `Vary: Origin`). Do NOT enable `-trust-proxy` unless the proxy strips client-supplied forwarding headers — otherwise anyone can spoof an IP and bypass the rate limiter.
 - **Backups**: The SQLite file at `-db` path is the complete state, but under WAL mode the latest writes live in the `-wal` file. Use Litestream for continuous replication, or the `sqlite3` CLI's `.backup` / `VACUUM INTO` (both WAL-safe); copying only the main file loses recent hits.
-- **Data retention**: Raw hits are kept indefinitely unless `-retention-days` is set; the daily summarizer rolls them up into `hits_summary` and `named_counts` tables (which are never purged, so the dashboard keeps full history) and backfills the last 7 days on startup. The current day is re-summarized every 10 minutes, so the Today/24h views' top pages and breakdowns are at most 10 minutes stale (totals are live from raw hits).
-- **Privacy**: `-hash-ip` replaces raw IPs with daily-salted hashes (unlinkable across days); sensitive query params (`token`, `code`, `password`, …) are stripped from stored query strings and referers.
+- **Data retention**: Raw hits are kept indefinitely unless `-retention-days` is set; the daily summarizer rolls them up into two tables that are never purged, so the dashboard keeps full history:
+  - `daily_paths` — one row per (UTC day, path, bot flag): hits, visitors, sessions, bounces, mean time on page, last title seen.
+  - `daily_breakdowns` — one row per (UTC day, dimension, value, bot flag) for referer, browser, os, device, viewport, query, dpr, user_agent and country.
+
+  Keying on (day, path) rather than (day, path, title, query) keeps a page one row however its `<title>` or query string changes, and means a day's rollup is small and stable. Rare values are dropped by a noise floor that scales with the day's traffic (bots are exempt, so a crawler can still be shown). The last 7 days are backfilled on startup; the current day is re-summarized every 10 minutes, so the overview's top pages and breakdowns are at most 10 minutes stale and cover whole days (headline totals are live from raw hits and cover the exact window).
+- **Privacy**: `-hash-ip` replaces raw IPs with daily-salted hashes (unlinkable across days); sensitive query params (`token`, `code`, `password`, …) are stripped from stored query strings and referers. Country lookup happens from the IP at record time, before hashing, so `-geoip` still works with `-hash-ip`.
+- **Geo**: `-geoip` takes an MMDB file (DB-IP's free country Lite database works). Without it, hits store an empty country and the map card says so. A file that cannot be opened fails startup rather than being ignored, so a typo does not silently drop country data; a lookup that finds nothing (private IP, unknown range) records an empty country.

@@ -1,4 +1,4 @@
-;(function() {
+;;(function() {
   'use strict';
 
   // The site owner configures these before the script loads, e.g.:
@@ -8,24 +8,72 @@
   window.goal.url = window.goal.url || "/api/hit";
   window.goal.key = window.goal.key || "";
 
-  var loadedAt = Date.now();
-  var sent = false;
+  // The session cookie matches the server's (goal.SessionCookieName): a
+  // visitor keeps one session id for as long as they browse with gaps under
+  // 30 minutes. When the middleware is in front of the site it has already
+  // set this cookie; on a static host the snippet mints one itself.
+  var SESSION_COOKIE = "_goal_sid";
+  var SESSION_SECONDS = 30 * 60;
 
-  function randomString(n) {
-    var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  function readCookie(name) {
+    var m = document.cookie.match(new RegExp("(?:^|; )" + name + "=([^;]+)"));
+    return m ? decodeURIComponent(m[1]) : "";
+  }
+
+  function writeCookie(name, value, maxAge) {
+    document.cookie = name + "=" + encodeURIComponent(value) +
+      "; path=/; max-age=" + maxAge + "; SameSite=Lax" +
+      (location.protocol === "https:" ? "; Secure" : "");
+  }
+
+  // randomID returns 32 hex chars from crypto.getRandomValues. Math.random is
+  // not a good source for ids that end up as analytics keys; this is the same
+  // shape as the server's NewVisitorID/NewSessionID.
+  function randomID() {
+    var bytes = new Uint8Array(16);
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (var i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
     var out = "";
-    for (var i = 0; i < n; i++) {
-      out += chars.charAt(Math.floor(Math.random() * chars.length));
+    for (var j = 0; j < bytes.length; j++) {
+      out += (bytes[j] < 16 ? "0" : "") + bytes[j].toString(16);
     }
     return out;
   }
 
+  // sessionID returns the current session id, minting one (and starting the
+  // 30-minute clock) when there is none. Every beacon refreshes the cookie's
+  // expiry, which is what makes it a sliding window.
+  function sessionID() {
+    var id = readCookie(SESSION_COOKIE);
+    if (!id) id = randomID();
+    writeCookie(SESSION_COOKIE, id, SESSION_SECONDS);
+    return id;
+  }
+
+  // Bot signals, mirroring zgo.at/isbot's BotJS* constants. These are the
+  // automation globals only a scripted browser carries. We do NOT drop the
+  // beacon when they match: the server has already recorded a hit for this
+  // page view, and dropping the beacon would leave that hit's time_on_page
+  // and viewport empty. Instead the beacon says is_bot=1 and the server ORs it
+  // into its own user-agent/IP verdict.
   function isBot() {
-    var w = window, d = document;
+    var w = window, d = document, n = navigator;
+    if (n.webdriver) return true;
     if (w.callPhantom || w._phantom || w.phantom) return true;
     if (w.__nightmare) return true;
-    if (d.__selenium_unwrapped || d.__webdriver_evaluate || d.__driver_evaluate) return true;
-    if (navigator.webdriver) return true;
+    if (d.__selenium_unwrapped || d.__webdriver_evaluate || d.__driver_evaluate ||
+        d.__fxdriver_evaluate || d.__fxdriver_unwrapped) return true;
+    if (w._Selenium_IDE_Recorder || w._selenium) return true;
+    if (w.domAutomation || w.domAutomationController) return true;
+    if (w.__playwright || w.__pw_manual || w.__puppeteer_evaluation_script__) return true;
+    // ChromeDriver injects globals named cdc_<random> into the page.
+    for (var k in w) {
+      if (k.indexOf("cdc_") === 0 || k.indexOf("$cdc_") === 0) return true;
+    }
+    if (/HeadlessChrome/.test(n.userAgent)) return true;
     return false;
   }
 
@@ -40,31 +88,83 @@
   // Read hit_id from the short-lived _goal_hit cookie set by the middleware.
   // JS can't read navigation response headers directly, so the server sets a
   // cookie with the hit_id. If absent (page wasn't served through
-  // GoalMiddleware — static hosts, Netlify, Vercel), recordHit falls back to
-  // a client-generated id and the beacon records the full hit by itself.
+  // GoalMiddleware — static hosts, Netlify, Vercel, or an SPA route change),
+  // the caller mints an id and the beacon records the full hit by itself.
   function getHitID() {
-    var m = document.cookie.match(/(?:^|; )_goal_hit=([^;]+)/);
-    return m ? decodeURIComponent(m[1]) : "";
+    return readCookie("_goal_hit");
   }
 
-  function buildParams(hitID) {
+  // --- Page views ---
+  //
+  // A page view is tracked as an object rather than a module-level timer:
+  //   path, query   what was on screen
+  //   title         captured when the view starts ('' = read at beacon time,
+  //                 for SPA routes whose title the router sets after pushState)
+  //   hitID         the server's hit id, or one we minted
+  //   elapsed       visible ms accumulated before the last hide
+  //   visibleSince  when the view last became visible (0 while hidden)
+  //   sent          whether a beacon already reported this view
+  //
+  // Only *visible* time counts toward time_on_page: a tab left in the
+  // background is not time on the page, and a bfcache restore must not
+  // measure the hours the page spent frozen.
+
+  function newPageView(path, query, title, hitID) {
+    return {
+      path: path,
+      query: query,
+      title: title,
+      hitID: hitID || "",
+      elapsed: 0,
+      visibleSince: document.visibilityState === "hidden" ? 0 : Date.now(),
+      sent: false,
+    };
+  }
+
+  function visibleMs(view) {
+    return view.elapsed + (view.visibleSince ? Date.now() - view.visibleSince : 0);
+  }
+
+  function pause(view) {
+    if (view.visibleSince) {
+      view.elapsed += Date.now() - view.visibleSince;
+      view.visibleSince = 0;
+    }
+  }
+
+  function resume(view) {
+    // pageshow fires on ordinary loads too, including in a background tab:
+    // only a visible page restarts the clock.
+    if (document.visibilityState === "hidden") return;
+    if (!view.visibleSince) view.visibleSince = Date.now();
+    // A view that was reported on hide can be reported again after the tab
+    // comes back, with the larger time on page.
+    view.sent = false;
+  }
+
+  var current = newPageView(
+    window.location.pathname,
+    window.location.search,
+    document.title,
+    getHitID()
+  );
+
+  function buildParams(view) {
     var params = new URLSearchParams();
-    params.set("hit_id", hitID);
+    params.set("hit_id", view.hitID);
     // The API key goes in the body, never the URL: a query-string key would
     // leak into access logs and Referer headers.
     if (window.goal.key) params.set("key", window.goal.key);
-    params.set("title", document.title);
-    params.set("time_on_page", Date.now() - loadedAt);
+    params.set("title", view.title || document.title);
+    params.set("time_on_page", visibleMs(view));
     params.set("width", window.screen.width);
     params.set("height", window.screen.height);
     params.set("device_pixel_ratio", window.devicePixelRatio || 1);
-    params.set("path", window.location.pathname);
-    params.set("query", window.location.search);
+    params.set("path", view.path);
+    params.set("query", view.query);
+    params.set("session_id", sessionID());
+    if (isBot()) params.set("is_bot", "1");
     return params;
-  }
-
-  function buildUrl() {
-    return window.goal.url;
   }
 
   // sendBeacon is the preferred transport: fire-and-forget on unload, survives
@@ -92,67 +192,59 @@
     }
   }
 
-  function recordHit() {
-    // sent guards against duplicate beacons: visibilitychange and pagehide
-    // both fire on page close, and either alone is enough.
-    if (sent || isBot() || dntEnabled()) return;
-    sent = true;
-
-    var hitID = getHitID() || randomString(10);
-
-    sendBeacon(buildUrl(), buildParams(hitID));
+  function recordView(view) {
+    if (dntEnabled() || view.sent) return;
+    view.sent = true;
+    if (!view.hitID) view.hitID = randomID();
+    sendBeacon(window.goal.url, buildParams(view));
   }
 
-  // --- Page lifecycle: fire beacon when the page is hidden or closed ---
+  // --- Lifecycle: beacon when the page is hidden or closed ---
 
-  // visibilitychange (modern browsers) — the page is being hidden or closed.
-  // This is the primary signal.
   document.addEventListener("visibilitychange", function() {
     if (document.visibilityState === "hidden") {
-      recordHit();
+      pause(current);
+      recordView(current);
+    } else {
+      resume(current);
     }
   });
 
-  // pagehide for older browsers that don't emit visibilitychange with
-  // "hidden" on close. { capture: true } ensures it runs before bfcache restore.
+  // pagehide for browsers that don't emit visibilitychange on close.
   window.addEventListener("pagehide", function() {
-    recordHit();
+    pause(current);
+    recordView(current);
   }, { capture: true });
 
-  // If the page is restored from bfcache it can be hidden/closed again, so
-  // allow another beacon.
+  // pageshow fires after a bfcache restore: the page is visible again and the
+  // clock restarts from now, not from when the page was first opened.
   window.addEventListener("pageshow", function() {
-    sent = false;
+    resume(current);
   });
 
-  // --- SPA route change detection ---
-  // Single-page apps change routes via history.pushState/replaceState without
-  // a full page load, so the middleware never sets a new _goal_hit cookie and
-  // the lifecycle listeners above never fire. We patch history methods and
-  // listen for popstate to detect client-side navigation, then:
-  //   1. Send a beacon for the outgoing page (time_on_page since load/last route)
-  //   2. Reset loadedAt so the next beacon measures time on the new page
-  // The server-side middleware must also re-run for the new route to set a
-  // fresh _goal_hit cookie — in most SPA setups this requires server-side
-  // rendering or a dedicated tracking call. If the cookie isn't refreshed,
-  // the beacon for the new route will use the old hit_id and update that hit
-  // with the new path/title (via UpdateHit coalescing). This is acceptable
-  // for analytics: the page change is still recorded.
-  var lastRoute = window.location.pathname + window.location.search;
-
+  // --- SPA route changes ---
+  //
+  // pushState/replaceState/popstate change the URL without a page load, so
+  // neither the middleware nor the lifecycle listeners above see it. We:
+  //   1. report the view being left (its own path and title — the URL has
+  //      already changed by now, so it must come from the view object, not
+  //      window.location)
+  //   2. start a new view for the new route, with a fresh hit id: the server
+  //      never saw this route, so there is no hit for it to merge into.
   function onRouteChange() {
-    var current = window.location.pathname + window.location.search;
-    if (current === lastRoute) return;
-    // Fire beacon for the page being navigated away from.
-    recordHit();
-    // Allow the next route (or page close) to send its own beacon.
-    sent = false;
-    // Reset the timer for the new page.
-    loadedAt = Date.now();
-    lastRoute = current;
+    var path = window.location.pathname;
+    var query = window.location.search;
+    if (path === current.path && query === current.query) return;
+
+    // The router usually sets document.title after pushState, so the title
+    // still on screen is the outgoing page's.
+    if (!current.title) current.title = document.title;
+    pause(current);
+    recordView(current);
+
+    current = newPageView(path, query, "", "");
   }
 
-  // Patch history.pushState — called by SPA routers on client-side navigation.
   var origPushState = history.pushState;
   history.pushState = function() {
     var ret = origPushState.apply(this, arguments);
@@ -160,7 +252,6 @@
     return ret;
   };
 
-  // Patch history.replaceState — some routers use this instead.
   var origReplaceState = history.replaceState;
   history.replaceState = function() {
     var ret = origReplaceState.apply(this, arguments);
@@ -168,6 +259,5 @@
     return ret;
   };
 
-  // popstate fires on back/forward navigation (including SPA route changes).
   window.addEventListener("popstate", onRouteChange);
 })();

@@ -208,10 +208,12 @@ class StatCards extends CoupElement {
           fmt(stats.TotalHits), stats.TotalHits, prev && prev.TotalHits)}
         ${this.card('Unique visitors',
           fmt(stats.UniqueVisitors), stats.UniqueVisitors, prev && prev.UniqueVisitors)}
+        ${this.card('Sessions',
+          fmt(stats.Sessions), stats.Sessions, prev && prev.Sessions)}
         ${this.card('Avg time on page',
           fmtDuration(stats.AvgTimeOnPage), stats.AvgTimeOnPage, prev && prev.AvgTimeOnPage)}
         ${this.card('Bounce rate',
-          stats.UniqueVisitors ? stats.BounceRate.toFixed(1) + '%' : '—',
+          stats.Sessions ? stats.BounceRate.toFixed(1) + '%' : '—',
           stats.BounceRate, prev && prev.BounceRate, true)}
       </div>
     `
@@ -336,7 +338,12 @@ class TopPaths extends CoupElement {
     return html`
       <table>
         <thead>
-          <tr><th>Page</th><th>Title</th><th class="num">Views</th><th class="num">Share</th></tr>
+          <tr>
+            <th>Page</th><th>Title</th>
+            <th class="num">Views</th><th class="num">Visitors</th>
+            <th class="num">Avg time</th><th class="num">Bounce</th>
+            <th class="num">Share</th>
+          </tr>
         </thead>
         <tbody>
           ${repeat(paths, (p) => p.Path + p.Title, (p) => html`
@@ -347,6 +354,9 @@ class TopPaths extends CoupElement {
               </td>
               <td class="title-cell">${p.Title || '—'}</td>
               <td class="num">${fmt(p.Num)}</td>
+              <td class="num">${fmt(p.Visitors)}</td>
+              <td class="num">${fmtDuration(p.AvgTimeOnPage)}</td>
+              <td class="num">${p.Sessions ? p.BounceRate.toFixed(0) + '%' : '—'}</td>
               <td class="num share">${total ? (p.Num / total * 100).toFixed(1) + '%' : '—'}</td>
             </tr>
           `)}
@@ -358,6 +368,22 @@ class TopPaths extends CoupElement {
 TopPaths.define()
 
 // --- Breakdown list (referers, browsers, OS, screen sizes) ---
+
+// labelFor renders a stored breakdown value the way a person reads it.
+// The stored form stays raw (a URL, a UA string, a WxH pair) so the same
+// table can be queried directly; only the display is prettified.
+function labelFor(type, name) {
+  if (type === 'dpr') return name + '×'
+  if (type === 'query') {
+    try { return decodeURIComponent(name.replace(/^\?/, '')) } catch { return name }
+  }
+  if (type === 'country') return countryName(name)
+  if (type === 'referer') {
+    try { const u = new URL(name); return u.hostname + (u.pathname !== '/' ? u.pathname : '') } catch { return name }
+  }
+  if (type === 'user_agent' && name.length > 70) return name.slice(0, 68) + '…'
+  return name || '(none)'
+}
 
 class BreakdownList extends CoupElement {
   static tag = 'breakdown-list'
@@ -377,7 +403,7 @@ class BreakdownList extends CoupElement {
         <div class="list">
           ${repeat(items, (i) => i.Name, (i) => html`
             <div class="it">
-              <span class="nm" title=${i.Name}>${i.Name || '(none)'}</span>
+              <span class="nm" title=${i.Name}>${labelFor(this.type, i.Name)}</span>
               <span class="n">${fmt(i.Num)}</span>
               <div class="track"><div class="fill" style="width: ${(i.Num / max * 100).toFixed(1)}%"></div></div>
             </div>
@@ -388,6 +414,97 @@ class BreakdownList extends CoupElement {
   }
 }
 BreakdownList.define()
+
+
+// countryName maps an ISO 3166-1 alpha-2 code to a display name. Kept short:
+// the map's own hover shows the code, and unknown codes fall back to the code.
+const COUNTRY_NAMES = {
+  US: 'United States', GB: 'United Kingdom', CA: 'Canada', AU: 'Australia',
+  DE: 'Germany', FR: 'France', NL: 'Netherlands', ES: 'Spain', IT: 'Italy',
+  SE: 'Sweden', NO: 'Norway', DK: 'Denmark', FI: 'Finland', PL: 'Poland',
+  RU: 'Russia', CN: 'China', JP: 'Japan', KR: 'South Korea', IN: 'India',
+  BR: 'Brazil', MX: 'Mexico', AR: 'Argentina', CL: 'Chile', CO: 'Colombia',
+  ZA: 'South Africa', NG: 'Nigeria', EG: 'Egypt', TR: 'Turkey', IL: 'Israel',
+  AE: 'United Arab Emirates', SA: 'Saudi Arabia', SG: 'Singapore', HK: 'Hong Kong',
+  TW: 'Taiwan', TH: 'Thailand', VN: 'Vietnam', ID: 'Indonesia', MY: 'Malaysia',
+  PH: 'Philippines', NZ: 'New Zealand', IE: 'Ireland', PT: 'Portugal',
+  CH: 'Switzerland', AT: 'Austria', BE: 'Belgium', CZ: 'Czechia', GR: 'Greece',
+  UA: 'Ukraine', RO: 'Romania', HU: 'Hungary', PK: 'Pakistan', BD: 'Bangladesh',
+  IR: 'Iran', IQ: 'Iraq', MA: 'Morocco', KE: 'Kenya', ET: 'Ethiopia',
+  PE: 'Peru', VE: 'Venezuela', EC: 'Ecuador', UY: 'Uruguay', PY: 'Paraguay',
+  BO: 'Bolivia', CR: 'Costa Rica', PA: 'Panama', GT: 'Guatemala', CU: 'Cuba',
+}
+function countryName(code) {
+  return COUNTRY_NAMES[code] || code
+}
+
+// The country outline is 35KB of simplified Natural Earth polygons, fetched
+// once per page load and drawn only when the country breakdown has rows.
+let countriesPromise = null
+// Resolved against the module URL, not a hardcoded /dashboard/, so the
+// dashboard works wherever DashboardMux mounts it.
+const loadCountries = () => (countriesPromise ||= fetch(new URL('./countries.json', import.meta.url)).then((r) => {
+  if (!r.ok) throw new Error('countries ' + r.status)
+  return r.json()
+}).catch(() => ({})))
+
+// WorldMap is an equirectangular SVG choropleth: x = lon + 180, y = 90 - lat.
+// It answers "where are these visitors" at a glance; the country list next
+// to it carries the exact numbers.
+class WorldMap extends CoupElement {
+  static tag = 'world-map'
+  static subscribe = [statsStore]
+
+  connected() {
+    loadCountries().then((map) => {
+      this._countries = map
+      this.render()
+    })
+  }
+
+  template() {
+    const stats = statsStore.state.stats
+    const items = (stats && stats.NamedCounts && stats.NamedCounts.country) || []
+    if (!items.length) {
+      return html`<div class="card"><h2>Where visitors are</h2><p class="empty">No country data in this range. Configure <code>GeoIPDB</code> (see <code>-geoip</code>) to record it.</p></div>`
+    }
+    const byCode = new Map(items.map((i) => [i.Name, i.Num]))
+    const max = Math.max(...items.map(i => i.Num), 1)
+    const countries = this._countries || {}
+    const shapes = []
+    for (const [code, rings] of Object.entries(countries)) {
+      const n = byCode.get(code) || 0
+      const path = rings.map((flat) => {
+        let d = ''
+        for (let i = 0; i < flat.length; i += 2) {
+          const x = (flat[i] + 180).toFixed(1)
+          const y = (90 - flat[i + 1]).toFixed(1)
+          d += (i === 0 ? 'M' : 'L') + x + ',' + y
+        }
+        return d + 'Z'
+      }).join(' ')
+      const t = n ? Math.max(0.15, n / max) : 0
+      shapes.push(svg`
+        <path class=${n ? 'country has' : 'country'} d=${path}
+          style=${n ? `fill-opacity:${t.toFixed(2)}` : ''}>
+          <title>${countryName(code)}${n ? ' — ' + fmt(n) + ' hits' : ''}</title>
+        </path>
+      `)
+    }
+    return html`
+      <div class="card">
+        <h2>Where visitors are <span class="hint">shaded by hits</span></h2>
+        <div class="map-wrap">
+          <svg class="worldmap" viewBox="0 0 360 180" preserveAspectRatio="xMidYMid meet"
+            role="img" aria-label="Visitors by country">
+            ${shapes}
+          </svg>
+        </div>
+      </div>
+    `
+  }
+}
+WorldMap.define()
 
 // --- Device breakdown (from stats.DeviceBreakdown) ---
 
@@ -445,13 +562,30 @@ class OverviewView extends CoupElement {
         <top-paths></top-paths>
       </div>
 
+      <world-map></world-map>
+
       <div class="split">
         <breakdown-list .type=${'referer'} .title=${'Referers'}></breakdown-list>
-        <device-list></device-list>
+        <breakdown-list .type=${'country'} .title=${'Countries'}></breakdown-list>
       </div>
 
+      <div class="split three">
+        <device-list></device-list>
+        <breakdown-list .type=${'viewport'} .title=${'Screen sizes'}></breakdown-list>
+        <breakdown-list .type=${'dpr'} .title=${'Pixel ratio'}></breakdown-list>
+      </div>
+
+      <div class="split three">
+        <breakdown-list .type=${'query'} .title=${'Query strings'}></breakdown-list>
+        <breakdown-list .type=${'browser'} .title=${'Browsers'}></breakdown-list>
+        <breakdown-list .type=${'os'} .title=${'Operating systems'}></breakdown-list>
+      </div>
+
+      <breakdown-list .type=${'user_agent'} .title=${'User agents'}></breakdown-list>
+
       <p class="note">
-        Totals are live from raw hits; top pages and breakdowns are rolled up every 10 minutes.
+        Totals are live from raw hits; top pages and breakdowns are rolled up every 10 minutes
+        and cover whole days.
         ${stats.BotHits ? html`<span class="bots-note">${fmt(stats.BotHits)} bot hits in this range.</span>` : nothing}
       </p>
     `
@@ -493,6 +627,12 @@ class PageView extends CoupElement {
             <breakdown-list .type=${'browser'} .title=${'Browsers'}></breakdown-list>
             <breakdown-list .type=${'os'} .title=${'Operating systems'}></breakdown-list>
           </div>
+          <div class="split three">
+            <breakdown-list .type=${'referer'} .title=${'Referers'}></breakdown-list>
+            <breakdown-list .type=${'country'} .title=${'Countries'}></breakdown-list>
+            <breakdown-list .type=${'query'} .title=${'Query strings'}></breakdown-list>
+          </div>
+          <breakdown-list .type=${'user_agent'} .title=${'User agents'}></breakdown-list>
         `}
 
       <p class="note">
