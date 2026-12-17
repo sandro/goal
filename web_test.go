@@ -2,6 +2,7 @@ package goal
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -32,7 +33,7 @@ func TestBeaconPostJSON(t *testing.T) {
 	}
 
 	// Verify the hit was stored.
-	stats, err := store.QueryStats(time.Now().Add(-time.Hour), time.Now().Add(time.Hour), "")
+	stats, err := store.QueryStats(time.Now().Add(-time.Hour), time.Now().Add(time.Hour), QueryOptions{})
 	if err != nil {
 		t.Fatalf("QueryStats: %v", err)
 	}
@@ -414,7 +415,7 @@ func TestMiddlewareBeaconCookieFlow(t *testing.T) {
 	}
 
 	// Step 3: verify the hit was stored with both server-side and browser-side data.
-	stats, err := store.QueryStats(time.Now().Add(-time.Hour), time.Now().Add(time.Hour), "")
+	stats, err := store.QueryStats(time.Now().Add(-time.Hour), time.Now().Add(time.Hour), QueryOptions{})
 	if err != nil {
 		t.Fatalf("QueryStats: %v", err)
 	}
@@ -427,7 +428,7 @@ func TestMiddlewareBeaconCookieFlow(t *testing.T) {
 	if err := store.Summarize(today); err != nil {
 		t.Fatalf("Summarize: %v", err)
 	}
-	stats2, err := store.QueryStats(today, today.Add(24*time.Hour), "")
+	stats2, err := store.QueryStats(today, today.Add(24*time.Hour), QueryOptions{})
 	if err != nil {
 		t.Fatalf("QueryStats after summarize: %v", err)
 	}
@@ -436,5 +437,80 @@ func TestMiddlewareBeaconCookieFlow(t *testing.T) {
 	}
 	if stats2.ByPath[0].Path != "/blog/post" {
 		t.Errorf("ByPath[0].Path = %q, want /blog/post", stats2.ByPath[0].Path)
+	}
+}
+
+// The dashboard's bot toggle and delta arrows are driven entirely by these two
+// query params; an older dashboard that omits them must keep the old behavior.
+func TestStatsEndpointQueryParams(t *testing.T) {
+	store := testStore(t)
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	nowMs := today.Add(time.Hour).UnixMilli()
+	for i := 0; i < 4; i++ {
+		store.InsertHit(Hit{ID: fmt.Sprintf("h-%d", i), Path: "/", VisitorID: "v1", CreatedAt: nowMs})
+	}
+	store.InsertHit(Hit{ID: "b-0", Path: "/", VisitorID: "bot", IsBot: true, CreatedAt: nowMs})
+
+	mux := NewCollectorMux(CollectorConfig{Store: store})
+	start := today.Format(time.RFC3339)
+	end := today.Add(24 * time.Hour).Format(time.RFC3339)
+
+	get := func(qs string) Stats {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/api/stats?start="+start+"&end="+end+qs, nil)
+		mux.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		var s Stats
+		if err := json.Unmarshal(rec.Body.Bytes(), &s); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return s
+	}
+
+	all := get("")
+	if all.TotalHits != 5 {
+		t.Errorf("default TotalHits = %d, want 5 (bots included)", all.TotalHits)
+	}
+	if all.Prev == nil {
+		t.Error("default Prev is nil, want the previous window")
+	}
+
+	humans := get("&exclude_bots=true")
+	if humans.TotalHits != 4 {
+		t.Errorf("exclude_bots TotalHits = %d, want 4", humans.TotalHits)
+	}
+	if humans.BotHits != 1 {
+		t.Errorf("exclude_bots BotHits = %d, want 1", humans.BotHits)
+	}
+}
+
+// With RetentionDays set, the previous window may already be deleted. The
+// endpoint must not report it as a traffic collapse.
+func TestStatsEndpointOmitsPurgedPrev(t *testing.T) {
+	store := testStore(t)
+
+	inst := &Instance{}
+	inst.Config.RetentionDays = 1
+	store.InsertHit(Hit{ID: "h-0", Path: "/", VisitorID: "v1", CreatedAt: time.Now().UnixMilli()})
+
+	mux := NewCollectorMux(CollectorConfig{Store: store, Instance: inst})
+
+	now := time.Now().UTC()
+	start := now.Add(-7 * 24 * time.Hour).Format(time.RFC3339)
+	end := now.Format(time.RFC3339)
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/api/stats?start="+start+"&end="+end, nil))
+
+	var s Stats
+	if err := json.Unmarshal(rec.Body.Bytes(), &s); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if s.Prev != nil {
+		t.Errorf("Prev = %+v, want nil: previous window is older than RetentionDays", s.Prev)
 	}
 }

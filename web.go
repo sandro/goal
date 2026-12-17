@@ -76,6 +76,10 @@ type CollectorConfig struct {
 	// package-level default instance (DefaultInstance); when it hasn't been
 	// Start()ed either, hits fall back to direct Store inserts.
 	Instance *Instance
+	// RetentionDays mirrors Instance.Config.RetentionDays. When zero it is
+	// read from Instance, so a caller that sets it at Start gets the correct
+	// answer without repeating it here.
+	RetentionDays int
 }
 
 // rateLimiter is a simple per-IP token bucket stub. It prevents a single IP
@@ -144,6 +148,9 @@ func (rl *rateLimiter) allow(ip string) bool {
 func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 	mux := http.NewServeMux()
 	limiter := newRateLimiter(10, 20) // 10 req/s per IP, burst 20
+	if cfg.RetentionDays == 0 && cfg.Instance != nil {
+		cfg.RetentionDays = cfg.Instance.Config.RetentionDays
+	}
 
 	mux.HandleFunc("/api/hit", func(w http.ResponseWriter, r *http.Request) {
 		inst := cfg.Instance
@@ -329,9 +336,12 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 			}
 		}
 
-		path := r.URL.Query().Get("path")
+		opts := queryOptionsFrom(r)
+		if cfg.RetentionDays > 0 {
+			opts.RawHitsPurgedBefore = time.Now().AddDate(0, 0, -cfg.RetentionDays)
+		}
 
-		stats, err := cfg.Store.QueryStats(start, end, path)
+		stats, err := cfg.Store.QueryStats(start, end, opts)
 		if err != nil {
 			log.Println("goal: stats query error:", err)
 			http.Error(w, "stats query failed", http.StatusInternalServerError)
@@ -376,9 +386,7 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 			bucket = "hour"
 		}
 
-		path := r.URL.Query().Get("path")
-
-		points, err := cfg.Store.QueryTimeseries(start, end, bucket, path)
+		points, err := cfg.Store.QueryTimeseries(start, end, bucket, queryOptionsFrom(r))
 		if err != nil {
 			log.Println("goal: timeseries query error:", err)
 			http.Error(w, "timeseries query failed", http.StatusInternalServerError)
@@ -400,6 +408,15 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 	})
 
 	return mux
+}
+
+// queryOptionsFrom reads the shared query parameters of /api/stats and
+// /api/timeseries. exclude_bots defaults to off so an older dashboard keeps
+// working; the dashboard sends it explicitly.
+func queryOptionsFrom(r *http.Request) QueryOptions {
+	q := r.URL.Query()
+	excludeBots, _ := strconv.ParseBool(q.Get("exclude_bots"))
+	return QueryOptions{Path: q.Get("path"), ExcludeBots: excludeBots}
 }
 
 // parseBeaconForm reads the goal.js URLSearchParams payload into a BeaconPayload.

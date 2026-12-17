@@ -274,3 +274,33 @@ func (s *specialResponseWriter) ReadFrom(r io.Reader) (int64, error) {
 	s.readFromCalled = true
 	return io.Copy(io.Discard, r)
 }
+
+// Start fills in the fields a caller may leave zero. A zero PersistInterval
+// used to panic time.NewTicker in the background poller.
+func TestStartMergesDefaults(t *testing.T) {
+	inst := &Instance{}
+	if err := inst.Start(Configuration{
+		DBPath: t.TempDir() + "/merge.sqlite3",
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		inst.Stop()
+		if inst.pool != nil {
+			inst.pool.Close()
+		}
+	})
+	if inst.Config.PersistInterval != DefaultConfig.PersistInterval {
+		t.Errorf("PersistInterval = %v, want %v", inst.Config.PersistInterval, DefaultConfig.PersistInterval)
+	}
+	if inst.Config.HitBufferSize != DefaultConfig.HitBufferSize {
+		t.Errorf("HitBufferSize = %d, want %d", inst.Config.HitBufferSize, DefaultConfig.HitBufferSize)
+	}
+	if inst.Config.GoalIDKey != DefaultConfig.GoalIDKey {
+		t.Errorf("GoalIDKey = %q, want %q", inst.Config.GoalIDKey, DefaultConfig.GoalIDKey)
+	}
+	// Booleans are not merged: false is a deliberate choice.
+	if inst.Config.StripSensitiveQuery {
+		t.Error("StripSensitiveQuery = true, want false (explicitly zero)")
+	}
+}

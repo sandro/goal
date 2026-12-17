@@ -87,8 +87,30 @@ var ErrNotStarted = fmt.Errorf("goal not started. Use Start function")
 var hourDuration = time.Second * 60 * 60
 var dayDuration = hourDuration * 24
 
+// mergeDefaults fills in the fields that cannot be left at zero. A zero
+// PersistInterval panics time.NewTicker, a zero HitBufferSize leaves an
+// unbuffered queue so every send blocks the request handler, and an empty
+// DBPath or GoalIDKey silently misconfigures storage and the hit-id context
+// key. Booleans are deliberately not merged: false is a valid choice.
+func mergeDefaults(c Configuration) Configuration {
+	if c.HitBufferSize == 0 {
+		c.HitBufferSize = DefaultConfig.HitBufferSize
+	}
+	if c.PersistInterval == 0 {
+		c.PersistInterval = DefaultConfig.PersistInterval
+	}
+	if c.DBPath == "" {
+		c.DBPath = DefaultConfig.DBPath
+	}
+	if c.GoalIDKey == "" {
+		c.GoalIDKey = DefaultConfig.GoalIDKey
+	}
+	return c
+}
+
 // Start boots the instance: opens the database, runs migrations, and starts
 // the background flusher and daily summarizer. Idempotent per instance.
+// Fields left at zero take their DefaultConfig value (see mergeDefaults).
 func (i *Instance) Start(config ...Configuration) error {
 	if i.started {
 		return nil
@@ -96,7 +118,7 @@ func (i *Instance) Start(config ...Configuration) error {
 	i.ctx, i.ctxCancel = context.WithCancel(context.Background())
 	i.Config = DefaultConfig
 	if len(config) > 0 {
-		i.Config = config[0]
+		i.Config = mergeDefaults(config[0])
 	}
 	i.hitQueue = make(chan Hit, i.Config.HitBufferSize)
 	i.updateHitQueue = make(chan Hit, i.Config.HitBufferSize)
@@ -460,67 +482,7 @@ func (i *Instance) purgeRawHits() {
 // named_counts. Idempotent: clears the day's rows first. Runs automatically
 // on a schedule (see summarizeJob); exported so operators can trigger it.
 func (i *Instance) SummarizeTables(date time.Time) {
-	dateUnix := date.Unix()
-
-	// Idempotent: clear any existing rows for this date before re-inserting.
-	if _, err := i.pool.Exec("DELETE FROM hits_summary WHERE date = ?", dateUnix); err != nil {
-		log.Println("Could not clear hits_summary", err)
-	}
-	if _, err := i.pool.Exec("DELETE FROM named_counts WHERE date = ?", dateUnix); err != nil {
-		log.Println("Could not clear named_counts", err)
-	}
-
-	_, err := i.pool.Exec(`
-		INSERT INTO hits_summary (path, query, title, response_time, time_on_page, is_bot, num, date)
-		SELECT path, query, title, cast(avg(response_time) as int), cast(avg(time_on_page) as int), is_bot, count(*) c, unixepoch(date(created_at/1000, 'unixepoch')) the_date
-		FROM hits
-		WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ?
-		GROUP BY path, query, title, is_bot, the_date
-`, dateUnix)
-	if err != nil {
-		log.Println("Could not insert hits_summary", err)
-	}
-
-	// Scale the named-count threshold with the day's traffic so small sites
-	// still get breakdowns (see summarizeMinCount).
-	var dayTotal struct {
-		Num int64 `db:"num"`
-	}
-	if err := i.pool.Get(&dayTotal,
-		`SELECT count(*) as num FROM hits WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ?`,
-		dateUnix); err != nil {
-		log.Println("Could not count day hits", err)
-	}
-	minCount := summarizeMinCount(dayTotal.Num)
-	cols := []string{"referer", "browser", "os"}
-	for _, col := range cols {
-		sql := fmt.Sprintf(`
-			INSERT INTO named_counts (type, name, num, date)
-			SELECT '%s', %s, count(*) c, unixepoch(date(created_at/1000, 'unixepoch')) the_date
-			FROM hits
-			WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ?
-			AND %s != ''
-			GROUP BY %s
-			HAVING c > %d
-	`, col, col, col, col, minCount)
-		_, err = i.pool.Exec(sql, dateUnix)
-		if err != nil {
-			log.Println("Could not insert named_counts", col, err)
-		}
-	}
-	// WxH: compute width||'x'||height in the inner query so the outer
-	// GROUP BY can reference the wh alias. NULL width/height excluded.
-	sql := fmt.Sprintf(`
-		INSERT INTO named_counts (type, name, num, date)
-		SELECT 'WxH', wh, count(*) c, the_date
-		FROM (SELECT width || 'x' || height as wh, unixepoch(date(created_at/1000, 'unixepoch')) the_date from hits
-			WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ? AND width IS NOT NULL AND height IS NOT NULL
-		)
-		GROUP BY wh, the_date
-		HAVING c > %d
-`, minCount)
-	_, err = i.pool.Exec(sql, dateUnix)
-	if err != nil {
-		log.Println("Could not insert named_counts", "WxH", err)
+	if err := summarizeTables(i.pool, date); err != nil {
+		log.Println("Could not summarize tables:", err)
 	}
 }

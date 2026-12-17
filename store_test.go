@@ -123,7 +123,7 @@ func TestQueryStats(t *testing.T) {
 
 	start := now.Add(-time.Hour)
 	end := now.Add(time.Hour)
-	stats, err := store.QueryStats(start, end, "")
+	stats, err := store.QueryStats(start, end, QueryOptions{})
 	if err != nil {
 		t.Fatalf("QueryStats: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestQueryStatsBounceRate(t *testing.T) {
 		})
 	}
 
-	stats, _ := store.QueryStats(now.Add(-time.Hour), now.Add(time.Hour), "")
+	stats, _ := store.QueryStats(now.Add(-time.Hour), now.Add(time.Hour), QueryOptions{})
 	// 1 bounce / 3 unique visitors = 33.33%
 	if stats.BounceRate < 33 || stats.BounceRate > 34 {
 		t.Errorf("BounceRate = %.2f, want ~33.33", stats.BounceRate)
@@ -197,7 +197,7 @@ func TestQueryTimeseries(t *testing.T) {
 	// Daily bucket for a 7-day range.
 	start := now.Add(-7 * 24 * time.Hour)
 	end := now.Add(time.Hour)
-	points, err := store.QueryTimeseries(start, end, "day", "")
+	points, err := store.QueryTimeseries(start, end, "day", QueryOptions{})
 	if err != nil {
 		t.Fatalf("QueryTimeseries day: %v", err)
 	}
@@ -213,7 +213,7 @@ func TestQueryTimeseries(t *testing.T) {
 	}
 
 	// Hourly bucket for a 24h range.
-	points, err = store.QueryTimeseries(now.Add(-24*time.Hour), now.Add(time.Hour), "hour", "")
+	points, err = store.QueryTimeseries(now.Add(-24*time.Hour), now.Add(time.Hour), "hour", QueryOptions{})
 	if err != nil {
 		t.Fatalf("QueryTimeseries hour: %v", err)
 	}
@@ -249,7 +249,7 @@ func TestSummarizeIdempotency(t *testing.T) {
 	}
 
 	// Query stats from summary tables.
-	stats1, err := store.QueryStats(today, today.Add(24*time.Hour), "")
+	stats1, err := store.QueryStats(today, today.Add(24*time.Hour), QueryOptions{})
 	if err != nil {
 		t.Fatalf("QueryStats (1st): %v", err)
 	}
@@ -259,7 +259,7 @@ func TestSummarizeIdempotency(t *testing.T) {
 		t.Fatalf("Summarize (2nd): %v", err)
 	}
 
-	stats2, err := store.QueryStats(today, today.Add(24*time.Hour), "")
+	stats2, err := store.QueryStats(today, today.Add(24*time.Hour), QueryOptions{})
 	if err != nil {
 		t.Fatalf("QueryStats (2nd): %v", err)
 	}
@@ -315,7 +315,7 @@ func TestQueryStatsPathFilter(t *testing.T) {
 	}
 
 	// No filter: all 10 hits.
-	all, err := store.QueryStats(now.Add(-time.Hour), now.Add(time.Hour), "")
+	all, err := store.QueryStats(now.Add(-time.Hour), now.Add(time.Hour), QueryOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,7 +324,7 @@ func TestQueryStatsPathFilter(t *testing.T) {
 	}
 
 	// Filter to /about: 6 hits, all Firefox, all Mobile.
-	about, err := store.QueryStats(now.Add(-time.Hour), now.Add(time.Hour), "/about")
+	about, err := store.QueryStats(now.Add(-time.Hour), now.Add(time.Hour), QueryOptions{Path: "/about"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +369,7 @@ func TestQueryTimeseriesPathFilter(t *testing.T) {
 	}
 
 	// No filter: 5 total.
-	points, err := store.QueryTimeseries(now.Add(-time.Hour), now.Add(time.Hour), "hour", "")
+	points, err := store.QueryTimeseries(now.Add(-time.Hour), now.Add(time.Hour), "hour", QueryOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +382,7 @@ func TestQueryTimeseriesPathFilter(t *testing.T) {
 	}
 
 	// Filter to /a: 3.
-	points, err = store.QueryTimeseries(now.Add(-time.Hour), now.Add(time.Hour), "hour", "/a")
+	points, err = store.QueryTimeseries(now.Add(-time.Hour), now.Add(time.Hour), "hour", QueryOptions{Path: "/a"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,5 +392,187 @@ func TestQueryTimeseriesPathFilter(t *testing.T) {
 	}
 	if total != 3 {
 		t.Errorf("/a filtered total = %d, want 3", total)
+	}
+}
+
+// Excluding bots has to move every number, not just the hit count: the
+// dashboard's "include bots" toggle is a lie if visitors, time on page, bounce
+// rate, breakdowns or the chart still count bots.
+func TestQueryStatsExcludeBots(t *testing.T) {
+	store := testStore(t)
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	nowMs := today.Add(time.Hour).UnixMilli()
+
+	// 8 human hits (2 visitors, 4 hits each) and 4 bot hits (4 distinct
+	// visitors, 1 hit each so they each count as a bounce). Enough traffic to
+	// clear summarizeMinCount for both browsers.
+	for i := 0; i < 8; i++ {
+		if err := store.InsertHit(Hit{
+			ID:         fmt.Sprintf("human-%d", i),
+			Path:       "/",
+			VisitorID:  fmt.Sprintf("h-%d", i%2),
+			Browser:    "Chrome",
+			Width:      1920,
+			TimeOnPage: 20000,
+			CreatedAt:  nowMs,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 4; i++ {
+		if err := store.InsertHit(Hit{
+			ID:         fmt.Sprintf("bot-%d", i),
+			Path:       "/",
+			VisitorID:  fmt.Sprintf("b-%d", i),
+			Browser:    "HeadlessChrome",
+			Width:      375, // Mobile
+			TimeOnPage: 1000,
+			IsBot:      true,
+			CreatedAt:  nowMs,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Summarize(today); err != nil {
+		t.Fatal(err)
+	}
+
+	start, end := today, today.Add(24*time.Hour)
+	all, err := store.QueryStats(start, end, QueryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	humans, err := store.QueryStats(start, end, QueryOptions{ExcludeBots: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if all.TotalHits != 12 || all.UniqueVisitors != 6 {
+		t.Fatalf("unfiltered: hits=%d visitors=%d, want 12/6", all.TotalHits, all.UniqueVisitors)
+	}
+	if humans.TotalHits != 8 {
+		t.Errorf("ExcludeBots TotalHits = %d, want 8", humans.TotalHits)
+	}
+	if humans.UniqueVisitors != 2 {
+		t.Errorf("ExcludeBots UniqueVisitors = %d, want 2", humans.UniqueVisitors)
+	}
+	// BotHits still reports what was excluded.
+	if humans.BotHits != 4 {
+		t.Errorf("ExcludeBots BotHits = %d, want 4", humans.BotHits)
+	}
+	if humans.AvgTimeOnPage != 20000 {
+		t.Errorf("ExcludeBots AvgTimeOnPage = %d, want 20000 (bots' 1s must not drag it down)", humans.AvgTimeOnPage)
+	}
+	// Humans: 2 visitors with 4 hits each → no bounces. All: 4 bots bounce.
+	if humans.BounceRate != 0 {
+		t.Errorf("ExcludeBots BounceRate = %.1f, want 0", humans.BounceRate)
+	}
+	if all.DeviceBreakdown["Mobile"] != 4 {
+		t.Errorf("unfiltered Mobile = %d, want 4", all.DeviceBreakdown["Mobile"])
+	}
+	if humans.DeviceBreakdown["Mobile"] != 0 {
+		t.Errorf("ExcludeBots Mobile = %d, want 0", humans.DeviceBreakdown["Mobile"])
+	}
+	if humans.DeviceBreakdown["Desktop"] != 8 {
+		t.Errorf("ExcludeBots Desktop = %d, want 8", humans.DeviceBreakdown["Desktop"])
+	}
+	// Summary-table breakdowns split by is_bot too.
+	var chrome, headless int64
+	for _, nc := range humans.NamedCounts["browser"] {
+		switch nc.Name {
+		case "Chrome":
+			chrome = nc.Num
+		case "HeadlessChrome":
+			headless = nc.Num
+		}
+	}
+	if chrome != 8 {
+		t.Errorf("ExcludeBots browser[Chrome] = %d, want 8", chrome)
+	}
+	if headless != 0 {
+		t.Errorf("ExcludeBots browser[HeadlessChrome] = %d, want 0", headless)
+	}
+	// ByPath reads hits_summary, which is keyed by is_bot.
+	if len(humans.ByPath) != 1 || humans.ByPath[0].Num != 8 {
+		t.Errorf("ExcludeBots ByPath = %+v, want one entry with 8", humans.ByPath)
+	}
+}
+
+func TestQueryTimeseriesExcludeBots(t *testing.T) {
+	store := testStore(t)
+
+	now := time.Now().UTC()
+	for i := 0; i < 3; i++ {
+		store.InsertHit(Hit{ID: fmt.Sprintf("h-%d", i), Path: "/", CreatedAt: now.UnixMilli()})
+	}
+	store.InsertHit(Hit{ID: "b-0", Path: "/", IsBot: true, CreatedAt: now.UnixMilli()})
+
+	sum := func(points []TimeseriesPoint) int64 {
+		var n int64
+		for _, p := range points {
+			n += p.Hits
+		}
+		return n
+	}
+	all, err := store.QueryTimeseries(now.Add(-time.Hour), now.Add(time.Hour), "hour", QueryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	humans, err := store.QueryTimeseries(now.Add(-time.Hour), now.Add(time.Hour), "hour", QueryOptions{ExcludeBots: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum(all) != 4 {
+		t.Errorf("unfiltered total = %d, want 4", sum(all))
+	}
+	if sum(humans) != 3 {
+		t.Errorf("ExcludeBots total = %d, want 3", sum(humans))
+	}
+}
+
+// Prev is the equal-length window immediately before the requested one, and
+// must carry the same filters.
+func TestQueryStatsPrevWindow(t *testing.T) {
+	store := testStore(t)
+
+	now := time.Now().UTC()
+	day := 24 * time.Hour
+	// 3 hits in the current window (now-1d .. now), 1 hit in the previous one.
+	for i := 0; i < 3; i++ {
+		store.InsertHit(Hit{
+			ID: fmt.Sprintf("cur-%d", i), Path: "/", VisitorID: fmt.Sprintf("v-%d", i),
+			CreatedAt: now.Add(-time.Hour).UnixMilli(),
+		})
+	}
+	store.InsertHit(Hit{
+		ID: "prev-0", Path: "/", VisitorID: "v-prev",
+		CreatedAt: now.Add(-36 * time.Hour).UnixMilli(),
+	})
+
+	stats, err := store.QueryStats(now.Add(-day), now, QueryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Prev == nil {
+		t.Fatal("Prev is nil, want the previous window")
+	}
+	if stats.Prev.TotalHits != 1 {
+		t.Errorf("Prev.TotalHits = %d, want 1", stats.Prev.TotalHits)
+	}
+	if stats.TotalHits != 3 {
+		t.Errorf("TotalHits = %d, want 3", stats.TotalHits)
+	}
+
+	// A purged previous window has no Prev: reporting it would show a fake
+	// traffic collapse rather than "unknown".
+	purged, err := store.QueryStats(now.Add(-day), now, QueryOptions{
+		RawHitsPurgedBefore: now.Add(-12 * time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if purged.Prev != nil {
+		t.Errorf("Prev = %+v, want nil when the previous window was purged", purged.Prev)
 	}
 }

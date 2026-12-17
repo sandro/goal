@@ -20,28 +20,53 @@ type Store interface {
 	// Summarize rolls up raw hits for a given date into hits_summary and
 	// named_counts. Idempotent: clears existing rows for the date first.
 	Summarize(date time.Time) error
-	// QueryStats retrieves aggregated statistics for a date range. If path is
-	// non-empty, results are filtered to that path only (per-page drill-down).
-	QueryStats(start, end time.Time, path string) (*Stats, error)
-	// QueryTimeseries returns hit counts bucketed by hour or day. If path is
-	// non-empty, results are filtered to that path only.
-	QueryTimeseries(start, end time.Time, bucket, path string) ([]TimeseriesPoint, error)
+	// QueryStats retrieves aggregated statistics for a date range, narrowed by
+	// opts (a path for drill-down, or bots excluded).
+	QueryStats(start, end time.Time, opts QueryOptions) (*Stats, error)
+	// QueryTimeseries returns hit counts bucketed by hour or day, narrowed by
+	// the same opts.
+	QueryTimeseries(start, end time.Time, bucket string, opts QueryOptions) ([]TimeseriesPoint, error)
 	// Close releases underlying resources.
 	Close() error
 }
 
+// QueryOptions narrows a stats or timeseries query.
+type QueryOptions struct {
+	// Path, when non-empty, restricts results to that path (drill-down).
+	Path string
+	// ExcludeBots drops bot hits from every count: totals, visitors, time on
+	// page, bounce rate, device/path/named breakdowns and the timeseries.
+	// BotHits still reports how many bot hits were seen, so a caller can show
+	// what it is hiding.
+	ExcludeBots bool
+	// RawHitsPurgedBefore, when non-zero, is the cutoff the collector deletes
+	// raw hits at (RetentionDays). Prev is omitted if its window starts before
+	// it: a half-purged previous window reads as a traffic collapse.
+	RawHitsPurgedBefore time.Time
+}
+
+// Totals are the headline numbers for a window. Kept separate from Stats so
+// the previous window can be reported without its breakdowns.
+type Totals struct {
+	TotalHits      int64
+	UniqueVisitors int64
+	AvgTimeOnPage  int64   // ms, 0 if no data
+	BounceRate     float64 // 0-100
+}
+
 // Stats holds aggregated analytics for a date range, returned by QueryStats.
+// Totals is embedded so its fields sit at the top level of the JSON object.
 type Stats struct {
-	TotalHits       int64
-	UniqueVisitors  int64
+	Totals
 	BotHits         int64
-	AvgTimeOnPage   int64            // ms, 0 if no data
-	BounceRate      float64          // 0-100
 	DeviceBreakdown map[string]int64 // Mobile/Tablet/Desktop/Unknown
 	// ByPath is a slice of path-level counts, sorted by num desc.
 	ByPath []PathCount
 	// NamedCounts groups referer/browser/os/viewport counts by type.
 	NamedCounts map[string][]NamedCount
+	// Prev holds the same totals for the equal-length window immediately
+	// before this one, for period-over-period deltas.
+	Prev *Totals
 }
 
 type PathCount struct {
@@ -129,16 +154,24 @@ func (s *SQLiteStore) UpdateHit(hit Hit) error {
 }
 
 func (s *SQLiteStore) Summarize(date time.Time) error {
+	return summarizeTables(s.pool, date)
+}
+
+// summarizeTables rolls one UTC day of raw hits into hits_summary and
+// named_counts. Shared by SQLiteStore.Summarize and Instance.SummarizeTables:
+// the dashboard reads these tables, so both entry points must write them the
+// same way.
+func summarizeTables(pool *slite.DBPool, date time.Time) error {
 	dateUnix := date.Unix()
 
-	if _, err := s.pool.Exec("DELETE FROM hits_summary WHERE date = ?", dateUnix); err != nil {
+	if _, err := pool.Exec("DELETE FROM hits_summary WHERE date = ?", dateUnix); err != nil {
 		return err
 	}
-	if _, err := s.pool.Exec("DELETE FROM named_counts WHERE date = ?", dateUnix); err != nil {
+	if _, err := pool.Exec("DELETE FROM named_counts WHERE date = ?", dateUnix); err != nil {
 		return err
 	}
 
-	_, err := s.pool.Exec(`
+	_, err := pool.Exec(`
 		INSERT INTO hits_summary (path, query, title, response_time, time_on_page, is_bot, num, date)
 		SELECT path, query, title, cast(avg(response_time) as int), cast(avg(time_on_page) as int), is_bot, count(*) c, unixepoch(date(created_at/1000, 'unixepoch')) the_date
 		FROM hits
@@ -154,20 +187,22 @@ func (s *SQLiteStore) Summarize(date time.Time) error {
 	var dayTotal struct {
 		Num int64 `db:"num"`
 	}
-	if err := s.pool.Get(&dayTotal,
+	if err := pool.Get(&dayTotal,
 		`SELECT count(*) as num FROM hits WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ?`,
 		dateUnix); err != nil {
 		return err
 	}
 	minCount := summarizeMinCount(dayTotal.Num)
+	// is_bot is part of the key so the dashboard can exclude bot traffic from
+	// the breakdowns without going back to the raw hits (which expire).
 	for _, col := range []string{"referer", "browser", "os"} {
-		_, err = s.pool.Exec(`
-			INSERT INTO named_counts (type, name, num, date)
-			SELECT '`+col+`', `+col+`, count(*) c, unixepoch(date(created_at/1000, 'unixepoch')) the_date
+		_, err = pool.Exec(`
+			INSERT INTO named_counts (type, name, num, date, is_bot)
+			SELECT '`+col+`', `+col+`, count(*) c, unixepoch(date(created_at/1000, 'unixepoch')) the_date, is_bot
 			FROM hits
 			WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ?
 			AND `+col+` != ''
-			GROUP BY `+col+`
+			GROUP BY `+col+`, is_bot
 			HAVING c > ?
 		`, dateUnix, minCount)
 		if err != nil {
@@ -175,93 +210,73 @@ func (s *SQLiteStore) Summarize(date time.Time) error {
 		}
 	}
 
-	_, err = s.pool.Exec(`
-		INSERT INTO named_counts (type, name, num, date)
-		SELECT 'WxH', wh, count(*) c, the_date
-		FROM (SELECT width || 'x' || height as wh, unixepoch(date(created_at/1000, 'unixepoch')) the_date from hits
+	_, err = pool.Exec(`
+		INSERT INTO named_counts (type, name, num, date, is_bot)
+		SELECT 'WxH', wh, count(*) c, the_date, is_bot
+		FROM (SELECT width || 'x' || height as wh, is_bot, unixepoch(date(created_at/1000, 'unixepoch')) the_date from hits
 			WHERE unixepoch(date(created_at/1000, 'unixepoch')) = ? AND width IS NOT NULL AND height IS NOT NULL
 		)
-		GROUP BY wh, the_date
+		GROUP BY wh, the_date, is_bot
 		HAVING c > ?
 	`, dateUnix, minCount)
 	return err
 }
 
-func (s *SQLiteStore) QueryStats(start, end time.Time, path string) (*Stats, error) {
+func (s *SQLiteStore) QueryStats(start, end time.Time, opts QueryOptions) (*Stats, error) {
 	startMs := start.UnixMilli()
 	endMs := end.UnixMilli()
 	startUnix := start.Unix()
 	endUnix := end.Unix()
 
-	// pathFilter is added to raw-hits queries when filtering to a single path.
-	pathFilter := ""
-	pathArg := []interface{}{}
-	if path != "" {
-		pathFilter = " AND path = ?"
-		pathArg = []interface{}{path}
+	// hitFilter narrows raw-hits queries: a single path in drill-down mode,
+	// and/or humans only. BotHits is always counted unfiltered so the caller
+	// can report what the bot toggle is hiding.
+	hitFilter, hitArgs := opts.hitFilter()
+
+	// humanFilter is the same filter for the summary tables, which are keyed
+	// by is_bot instead of filtering a column on hits.
+	humanSummary := ""
+	if opts.ExcludeBots {
+		humanSummary = " AND is_bot = 0"
 	}
 
 	var stats Stats
 
-	type countRow struct {
-		Num int64 `db:"num"`
+	var err error
+	stats.Totals, err = s.totals(startMs, endMs, hitFilter, hitArgs)
+	if err != nil {
+		return nil, err
 	}
 
-	var err error
+	// BotHits: counted with the path filter but without the bot filter.
+	botFilter, botArgs := QueryOptions{Path: opts.Path}.hitFilter()
 	{
-		var c countRow
-		err = s.pool.Get(&c,
-			`SELECT count(*) as num FROM hits WHERE created_at >= ? AND created_at < ?`+pathFilter,
-			append([]interface{}{startMs, endMs}, pathArg...)...)
-		if err != nil {
-			return nil, err
+		var b struct {
+			Num int64 `db:"num"`
 		}
-		stats.TotalHits = c.Num
-		var u countRow
-		err = s.pool.Get(&u,
-			`SELECT count(DISTINCT visitor_id) as num FROM hits WHERE created_at >= ? AND created_at < ? AND visitor_id != ''`+pathFilter,
-			append([]interface{}{startMs, endMs}, pathArg...)...)
-		if err != nil {
-			return nil, err
-		}
-		stats.UniqueVisitors = u.Num
-		var b countRow
 		err = s.pool.Get(&b,
-			`SELECT count(*) as num FROM hits WHERE created_at >= ? AND created_at < ? AND is_bot = 1`+pathFilter,
-			append([]interface{}{startMs, endMs}, pathArg...)...)
+			`SELECT count(*) as num FROM hits WHERE created_at >= ? AND created_at < ? AND is_bot = 1`+botFilter,
+			append([]interface{}{startMs, endMs}, botArgs...)...)
 		if err != nil {
 			return nil, err
 		}
 		stats.BotHits = b.Num
 	}
 
-	// Avg time on page (only count hits with time_on_page > 0).
-	{
-		var t countRow
-		err = s.pool.Get(&t,
-			`SELECT cast(avg(time_on_page) as int) as num FROM hits
-			 WHERE created_at >= ? AND created_at < ? AND time_on_page > 0`+pathFilter,
-			append([]interface{}{startMs, endMs}, pathArg...)...)
-		if err != nil {
-			return nil, err
-		}
-		stats.AvgTimeOnPage = t.Num
-	}
-
-	// Bounce rate: visitors with exactly 1 hit / total unique visitors.
-	{
-		var bounces countRow
-		err = s.pool.Get(&bounces,
-			`SELECT count(*) as num FROM (
-				SELECT visitor_id, count(*) as c FROM hits
-				WHERE created_at >= ? AND created_at < ? AND visitor_id != ''`+pathFilter+`
-				GROUP BY visitor_id HAVING c = 1
-			)`, append([]interface{}{startMs, endMs}, pathArg...)...)
-		if err != nil {
-			return nil, err
-		}
-		if stats.UniqueVisitors > 0 {
-			stats.BounceRate = float64(bounces.Num) / float64(stats.UniqueVisitors) * 100
+	// Previous window: the equal-length span immediately before this one.
+	// Same filters, so a delta compares like with like. Skipped when raw hits
+	// from before this window have been purged (RetentionDays): a partial
+	// previous window would show up as a fake collapse in traffic.
+	span := end.Sub(start)
+	if span > 0 {
+		prevStart := start.Add(-span)
+		complete := opts.RawHitsPurgedBefore.IsZero() || !prevStart.Before(opts.RawHitsPurgedBefore)
+		if complete {
+			prev, err := s.totals(prevStart.UnixMilli(), startMs, hitFilter, hitArgs)
+			if err != nil {
+				return nil, err
+			}
+			stats.Prev = &prev
 		}
 	}
 
@@ -281,8 +296,8 @@ func (s *SQLiteStore) QueryStats(start, end time.Time, path string) (*Stats, err
 				END as device,
 				count(*) as num
 			 FROM hits
-			 WHERE created_at >= ? AND created_at < ?`+pathFilter+`
-			 GROUP BY device`, append([]interface{}{startMs, endMs}, pathArg...)...)
+			 WHERE created_at >= ? AND created_at < ?`+hitFilter+`
+			 GROUP BY device`, append([]interface{}{startMs, endMs}, hitArgs...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -293,10 +308,11 @@ func (s *SQLiteStore) QueryStats(start, end time.Time, path string) (*Stats, err
 	}
 
 	// Top paths from hits_summary (aggregated, fast). Skipped in drill-down mode.
-	if path == "" {
+	if opts.Path == "" {
 		err = s.pool.Select(&stats.ByPath,
 			`SELECT path, title, sum(num) as num FROM hits_summary
-			 WHERE date >= ? AND date < ? GROUP BY path, title ORDER BY num DESC LIMIT 50`,
+			 WHERE date >= ? AND date < ?`+humanSummary+`
+			 GROUP BY path, title ORDER BY num DESC LIMIT 50`,
 			startUnix, endUnix)
 		if err != nil {
 			return nil, err
@@ -307,7 +323,7 @@ func (s *SQLiteStore) QueryStats(start, end time.Time, path string) (*Stats, err
 	// named_counts summary table. In drill-down mode (path != ""), compute
 	// breakdowns from raw hits filtered by path.
 	stats.NamedCounts = make(map[string][]NamedCount)
-	if path == "" {
+	if opts.Path == "" {
 		var named []struct {
 			Type string `db:"type"`
 			Name string `db:"name"`
@@ -315,7 +331,8 @@ func (s *SQLiteStore) QueryStats(start, end time.Time, path string) (*Stats, err
 		}
 		err = s.pool.Select(&named,
 			`SELECT type, name, sum(num) as num FROM named_counts
-			 WHERE date >= ? AND date < ? GROUP BY type, name ORDER BY type, num DESC`,
+			 WHERE date >= ? AND date < ?`+humanSummary+`
+			 GROUP BY type, name ORDER BY type, num DESC`,
 			startUnix, endUnix)
 		if err != nil {
 			return nil, err
@@ -333,9 +350,9 @@ func (s *SQLiteStore) QueryStats(start, end time.Time, path string) (*Stats, err
 			}
 			err = s.pool.Select(&rows,
 				`SELECT `+col+` as name, count(*) as num FROM hits
-				 WHERE created_at >= ? AND created_at < ?`+pathFilter+` AND `+col+` != ''
+				 WHERE created_at >= ? AND created_at < ?`+hitFilter+` AND `+col+` != ''
 				 GROUP BY `+col+` ORDER BY num DESC LIMIT 20`,
-				append([]interface{}{startMs, endMs}, pathArg...)...)
+				append([]interface{}{startMs, endMs}, hitArgs...)...)
 			if err != nil {
 				return nil, err
 			}
@@ -351,9 +368,9 @@ func (s *SQLiteStore) QueryStats(start, end time.Time, path string) (*Stats, err
 		}
 		err = s.pool.Select(&wxh,
 			`SELECT width || 'x' || height as name, count(*) as num FROM hits
-			 WHERE created_at >= ? AND created_at < ?`+pathFilter+` AND width IS NOT NULL AND height IS NOT NULL
+			 WHERE created_at >= ? AND created_at < ?`+hitFilter+` AND width IS NOT NULL AND height IS NOT NULL
 			 GROUP BY width || 'x' || height ORDER BY num DESC LIMIT 20`,
-			append([]interface{}{startMs, endMs}, pathArg...)...)
+			append([]interface{}{startMs, endMs}, hitArgs...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -367,7 +384,70 @@ func (s *SQLiteStore) QueryStats(start, end time.Time, path string) (*Stats, err
 	return &stats, nil
 }
 
-func (s *SQLiteStore) QueryTimeseries(start, end time.Time, bucket, path string) ([]TimeseriesPoint, error) {
+// hitFilter renders the raw-hits WHERE fragment for these options, with the
+// matching bind arguments.
+func (o QueryOptions) hitFilter() (string, []interface{}) {
+	filter := ""
+	var args []interface{}
+	if o.Path != "" {
+		filter += " AND path = ?"
+		args = append(args, o.Path)
+	}
+	if o.ExcludeBots {
+		filter += " AND is_bot = 0"
+	}
+	return filter, args
+}
+
+// totals computes the headline numbers for one window: hits, unique visitors,
+// average time on page, and bounce rate (visitors with exactly one hit).
+func (s *SQLiteStore) totals(startMs, endMs int64, filter string, filterArgs []interface{}) (Totals, error) {
+	var t Totals
+	type countRow struct {
+		Num int64 `db:"num"`
+	}
+	args := append([]interface{}{startMs, endMs}, filterArgs...)
+
+	var c countRow
+	if err := s.pool.Get(&c,
+		`SELECT count(*) as num FROM hits WHERE created_at >= ? AND created_at < ?`+filter, args...); err != nil {
+		return t, err
+	}
+	t.TotalHits = c.Num
+
+	var u countRow
+	if err := s.pool.Get(&u,
+		`SELECT count(DISTINCT visitor_id) as num FROM hits WHERE created_at >= ? AND created_at < ? AND visitor_id != ''`+filter, args...); err != nil {
+		return t, err
+	}
+	t.UniqueVisitors = u.Num
+
+	// Avg time on page (only count hits with time_on_page > 0).
+	var avg countRow
+	if err := s.pool.Get(&avg,
+		`SELECT cast(avg(time_on_page) as int) as num FROM hits
+		 WHERE created_at >= ? AND created_at < ? AND time_on_page > 0`+filter, args...); err != nil {
+		return t, err
+	}
+	t.AvgTimeOnPage = avg.Num
+
+	// Bounce rate: visitors with exactly 1 hit / total unique visitors.
+	var bounces countRow
+	if err := s.pool.Get(&bounces,
+		`SELECT count(*) as num FROM (
+			SELECT visitor_id, count(*) as c FROM hits
+			WHERE created_at >= ? AND created_at < ? AND visitor_id != ''`+filter+`
+			GROUP BY visitor_id HAVING c = 1
+		)`, args...); err != nil {
+		return t, err
+	}
+	if t.UniqueVisitors > 0 {
+		t.BounceRate = float64(bounces.Num) / float64(t.UniqueVisitors) * 100
+	}
+	return t, nil
+}
+
+func (s *SQLiteStore) QueryTimeseries(start, end time.Time, bucket string, opts QueryOptions) ([]TimeseriesPoint, error) {
 	startMs := start.UnixMilli()
 	endMs := end.UnixMilli()
 
@@ -379,12 +459,8 @@ func (s *SQLiteStore) QueryTimeseries(start, end time.Time, bucket, path string)
 	}
 	bucketSecs := divisorMs / 1000
 
-	pathFilter := ""
-	args := []interface{}{divisorMs, bucketSecs, startMs, endMs}
-	if path != "" {
-		pathFilter = " AND path = ?"
-		args = append(args, path)
-	}
+	filter, filterArgs := opts.hitFilter()
+	args := append([]interface{}{divisorMs, bucketSecs, startMs, endMs}, filterArgs...)
 
 	var rows []struct {
 		Bucket int64 `db:"bucket"`
@@ -393,7 +469,7 @@ func (s *SQLiteStore) QueryTimeseries(start, end time.Time, bucket, path string)
 	err := s.pool.Select(&rows,
 		`SELECT (created_at / ?) * ? as bucket, count(*) as hits
 		 FROM hits
-		 WHERE created_at >= ? AND created_at < ?`+pathFilter+`
+		 WHERE created_at >= ? AND created_at < ?`+filter+`
 		 GROUP BY bucket ORDER BY bucket`,
 		args...)
 	if err != nil {
