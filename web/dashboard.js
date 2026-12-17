@@ -100,6 +100,15 @@ function fmt(n) {
   return n == null ? '0' : n.toLocaleString()
 }
 
+// fmtMs renders a server latency in the unit that reads best at its size:
+// milliseconds under a second, seconds above. '—' when nothing was recorded
+// (beacon-only hits, or a site that never runs the Go middleware).
+function fmtMs(ms) {
+  if (ms == null || ms <= 0) return '—'
+  if (ms < 1000) return ms + 'ms'
+  return (ms / 1000).toFixed(2) + 's'
+}
+
 function fmtDuration(ms) {
   if (!ms || ms <= 0) return '—'
   const s = Math.round(ms / 1000)
@@ -212,6 +221,8 @@ class StatCards extends CoupElement {
           fmt(stats.Sessions), stats.Sessions, prev && prev.Sessions)}
         ${this.card('Avg time on page',
           fmtDuration(stats.AvgTimeOnPage), stats.AvgTimeOnPage, prev && prev.AvgTimeOnPage)}
+        ${this.card('Avg server response',
+          fmtMs(stats.AvgResponseTime), stats.AvgResponseTime, prev && prev.AvgResponseTime, true)}
         ${this.card('Bounce rate',
           stats.Sessions ? stats.BounceRate.toFixed(1) + '%' : '—',
           stats.BounceRate, prev && prev.BounceRate, true)}
@@ -341,7 +352,7 @@ class TopPaths extends CoupElement {
           <tr>
             <th>Page</th><th>Title</th>
             <th class="num">Views</th><th class="num">Visitors</th>
-            <th class="num">Avg time</th><th class="num">Bounce</th>
+            <th class="num">Avg time</th><th class="num">Response</th><th class="num">Bounce</th>
             <th class="num">Share</th>
           </tr>
         </thead>
@@ -356,6 +367,7 @@ class TopPaths extends CoupElement {
               <td class="num">${fmt(p.Num)}</td>
               <td class="num">${fmt(p.Visitors)}</td>
               <td class="num">${fmtDuration(p.AvgTimeOnPage)}</td>
+              <td class="num">${fmtMs(p.AvgResponseTime)}</td>
               <td class="num">${p.Sessions ? p.BounceRate.toFixed(0) + '%' : '—'}</td>
               <td class="num share">${total ? (p.Num / total * 100).toFixed(1) + '%' : '—'}</td>
             </tr>

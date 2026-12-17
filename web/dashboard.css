@@ -57,7 +57,7 @@ header h1 { font-size: 22px; margin: 0; font-weight: 700; letter-spacing: -0.015
 .btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
 
 /* Stat cards */
-.hero-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px; }
+.hero-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px; }
 .stat { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
 .stat .l { font-size: 12px; color: var(--muted); }
 .stat .v { font-size: 28px; font-weight: 700; letter-spacing: -0.02em; margin-top: 4px; font-variant-numeric: tabular-nums; }

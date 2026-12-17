@@ -141,14 +141,16 @@ For cross-origin collection (beacon from a different domain than the collector),
 
 The dashboard is at `/dashboard`. It shows:
 
-- **Summary cards**: page views, unique visitors, sessions, avg time on page, bounce rate — each with a delta against the previous equal-length window
+- **Summary cards**: page views, unique visitors, sessions, avg time on page, avg server response, bounce rate — each with a delta against the previous equal-length window
 - **Time-series chart**: hits over time (hourly from raw hits for short ranges, daily from the rollups for long)
-- **Top pages**: most-viewed paths with visitors, sessions, avg time and bounce rate; click a row to drill into that page's own numbers
+- **Top pages**: most-viewed paths with visitors, sessions, avg time, avg server response and bounce rate; click a row to drill into that page's own numbers
 - **Map**: world choropleth shaded by visitors per country (needs `-geoip`; empty without it)
 - **Breakdowns**: referers, countries, devices (mobile/tablet/desktop), screen sizes, pixel ratio, query strings, browsers, operating systems, user agents
 - **Bot toggle**: humans only by default; tick "include bots" to see crawler traffic, which is recorded and flagged rather than dropped
 - **Date ranges**: preset (Today / 24h / 7d / 30d) or custom date picker
 - **Auto-refresh**: toggle to poll every 30 seconds
+
+Two different "times" are reported and they measure different things: **avg time on page** is the browser's dwell time reported by `goal.js`, **avg server response** is the Go handler's latency (`time.Since(startAt)` stamped by the middleware), which is only recorded for hits that came through the middleware — a beacon-only hit contributes nothing to it.
 
 Sessions are a 30-minute inactivity window per visitor: a hit continues the visitor's session if it lands within 30 minutes of the previous one, and a bounce is a session with a single hit. The middleware sets a sliding `_goal_sid` cookie; the beacon sends its ID too, and the rollup derives sessions from the hit stream so the numbers match whether or not the beacon fired.
 
@@ -186,7 +188,7 @@ go test -race ./...
 - **Reverse proxy**: Put goal behind nginx/Caddy for TLS. The beacon endpoint handles CORS with `Access-Control-Allow-Origin` echoing the request Origin (plus `Vary: Origin`). Do NOT enable `-trust-proxy` unless the proxy strips client-supplied forwarding headers — otherwise anyone can spoof an IP and bypass the rate limiter.
 - **Backups**: The SQLite file at `-db` path is the complete state, but under WAL mode the latest writes live in the `-wal` file. Use Litestream for continuous replication, or the `sqlite3` CLI's `.backup` / `VACUUM INTO` (both WAL-safe); copying only the main file loses recent hits.
 - **Data retention**: Raw hits are kept indefinitely unless `-retention-days` is set; the daily summarizer rolls them up into two tables that are never purged, so the dashboard keeps full history:
-  - `daily_paths` — one row per (UTC day, path, bot flag): hits, visitors, sessions, bounces, mean time on page, last title seen.
+  - `daily_paths` — one row per (UTC day, path, bot flag): hits, visitors, sessions, bounces, mean time on page, mean server response time, last title seen.
   - `daily_breakdowns` — one row per (UTC day, dimension, value, bot flag) for referer, browser, os, device, viewport, query, dpr, user_agent and country.
 
   Keying on (day, path) rather than (day, path, title, query) keeps a page one row however its `<title>` or query string changes, and means a day's rollup is small and stable. Rare values are dropped by a noise floor that scales with the day's traffic (bots are exempt, so a crawler can still be shown). The last 7 days are backfilled on startup; the current day is re-summarized every 10 minutes, so the overview's top pages and breakdowns are at most 10 minutes stale and cover whole days (headline totals are live from raw hits and cover the exact window).
