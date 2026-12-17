@@ -514,3 +514,59 @@ func TestStatsEndpointOmitsPurgedPrev(t *testing.T) {
 		t.Errorf("Prev = %+v, want nil: previous window is older than RetentionDays", s.Prev)
 	}
 }
+
+// DashboardMux must cope with the default (empty) mount path: ServerConfig
+// leaves DashboardPath at zero unless the caller sets it, and "GET " is not a
+// valid ServeMux pattern — it panicked at boot.
+func TestDashboardMuxDefaultPath(t *testing.T) {
+	for _, in := range []string{"", "/", "dashboard", "/dashboard", "/dashboard/"} {
+		if got := normalizeBasePath(in); got == "" || got[0] != '/' {
+			t.Errorf("normalizeBasePath(%q) = %q, want a leading slash", in, got)
+		}
+	}
+	if got := normalizeBasePath(""); got != "/" {
+		t.Errorf("normalizeBasePath(\"\") = %q, want \"/\"", got)
+	}
+	if got := normalizeBasePath("/dashboard/"); got != "/dashboard" {
+		t.Errorf("normalizeBasePath(\"/dashboard/\") = %q, want \"/dashboard\"", got)
+	}
+
+	// The mux itself must register without panicking for the default path.
+	mux := DashboardMux("")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if rec.Code != 200 {
+		t.Errorf("GET / on a root-mounted dashboard = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Errorf("Content-Type = %q, want html", ct)
+	}
+
+	// And a dashboard built at one mount must not advertise the old grit asset.
+	rec2 := httptest.NewRecorder()
+	DashboardMux("/dashboard").ServeHTTP(rec2, httptest.NewRequest("GET", "/dashboard/grit.css", nil))
+	if rec2.Code != 404 {
+		t.Errorf("GET /dashboard/grit.css = %d, want 404 (grit was removed)", rec2.Code)
+	}
+}
+
+// ComposeMux registers the "/" → dashboard redirect. A bare "GET /" is a
+// subtree pattern in Go 1.22+ ServeMux and matched the dashboard route too,
+// so /dashboard redirected to itself until the browser gave up.
+func TestComposeMuxRedirectsToDashboardOnce(t *testing.T) {
+	store := testStore(t)
+	collector := NewCollectorMux(CollectorConfig{Store: store})
+	top := ComposeMux(collector, DashboardMux("/dashboard"), "", "/dashboard")
+
+	rec := httptest.NewRecorder()
+	top.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/dashboard" {
+		t.Errorf("GET / = %d → %q, want 302 → /dashboard", rec.Code, rec.Header().Get("Location"))
+	}
+
+	rec = httptest.NewRecorder()
+	top.ServeHTTP(rec, httptest.NewRequest("GET", "/dashboard", nil))
+	if rec.Code != 200 {
+		t.Errorf("GET /dashboard = %d, want 200 (must not redirect to itself)", rec.Code)
+	}
+}

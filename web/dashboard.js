@@ -1,4 +1,4 @@
-import { CoupElement, html, repeat, Store } from './coup.js'
+import { CoupElement, html, svg, repeat, nothing, Store } from './coup.js'
 
 // --- Store: shared state for stats data + date range ---
 
@@ -10,13 +10,15 @@ const statsStore = new Store({
   range: '7d',         // 'today' | '24h' | '7d' | '30d' | 'custom'
   customStart: '',     // yyyy-mm-dd for custom range
   customEnd: '',
+  includeBots: false,
   autoRefresh: false,
-  drillPath: '',      // non-empty = per-page drill-down mode
+  drillPath: '',      // non-empty = the per-page view is showing
+  drillTitle: '',     // page title of the drilled path, for the heading
 })
 
 const RANGES = {
   today: { label: 'Today', days: 0, end: 'now' },
-  '24h':  { label: '24 hours', days: 1, end: 'now' },
+  '24h':  { label: '24h', days: 1, end: 'now' },
   '7d':   { label: '7 days', days: 7, end: 'now' },
   '30d':  { label: '30 days', days: 30, end: 'now' },
 }
@@ -33,9 +35,8 @@ function computeRange(range) {
   } else if (range === 'custom') {
     const s = statsStore.state.customStart
     const e = statsStore.state.customEnd
-    if (s) start = new Date(s + 'T00:00:00')
-    if (e) return { start: start, end: new Date(e + 'T23:59:59') }
-    return { start: end, end: end }
+    start = s ? new Date(s + 'T00:00:00') : new Date(end)
+    return { start, end: e ? new Date(e + 'T23:59:59') : end }
   } else {
     const r = RANGES[range] || RANGES['7d']
     start = new Date(end - r.days * 24 * 60 * 60 * 1000)
@@ -43,17 +44,22 @@ function computeRange(range) {
   return { start, end }
 }
 
+function rangeLabel() {
+  const { range, includeBots } = statsStore.state
+  const label = range === 'custom' ? 'Custom range' : (RANGES[range] || RANGES['7d']).label
+  return label + (includeBots ? ' · including bots' : ' · humans only')
+}
+
 async function fetchStats() {
-  const range = statsStore.state.range
+  const { range, drillPath, includeBots } = statsStore.state
   const { start, end } = computeRange(range)
 
   const qs = new URLSearchParams({
     start: start.toISOString(),
     end: end.toISOString(),
   })
-  if (statsStore.state.drillPath) {
-    qs.set('path', statsStore.state.drillPath)
-  }
+  if (drillPath) qs.set('path', drillPath)
+  if (!includeBots) qs.set('exclude_bots', 'true')
 
   statsStore.set({ loading: true, error: null })
 
@@ -72,13 +78,13 @@ async function fetchStats() {
   }
 }
 
-function drillDown(path) {
-  statsStore.set({ drillPath: path })
+function drillDown(path, title) {
+  statsStore.set({ drillPath: path, drillTitle: title || '' })
   fetchStats()
 }
 
 function drillBack() {
-  statsStore.set({ drillPath: '' })
+  statsStore.set({ drillPath: '', drillTitle: '' })
   fetchStats()
 }
 
@@ -88,31 +94,57 @@ function setAutoRefresh(on) {
   statsStore.set({ autoRefresh: on })
 }
 
-// --- Date range selector ---
+// --- Formatting helpers ---
+
+function fmt(n) {
+  return n == null ? '0' : n.toLocaleString()
+}
+
+function fmtDuration(ms) {
+  if (!ms || ms <= 0) return '—'
+  const s = Math.round(ms / 1000)
+  if (s < 60) return s + 's'
+  const m = Math.floor(s / 60)
+  if (m < 60) return m + 'm ' + (s % 60) + 's'
+  return Math.floor(m / 60) + 'h ' + (m % 60) + 'm'
+}
+
+// delta returns the change against the previous window, or null when there is
+// nothing to compare against. prev == 0 means the previous window was empty,
+// where a percentage is meaningless — report 'new' instead of Infinity%.
+function delta(cur, prev) {
+  if (prev == null) return null
+  if (prev === 0) return cur > 0 ? { text: 'new', up: true } : null
+  const pct = (cur - prev) / prev * 100
+  return { text: Math.abs(pct).toFixed(1) + '%', up: pct >= 0 }
+}
+
+// --- Date range selector + bot toggle ---
 
 class RangeSelector extends CoupElement {
   static tag = 'range-selector'
   static subscribe = [statsStore]
 
   template() {
-    const current = statsStore.state.range
-    const ar = statsStore.state.autoRefresh
+    const { range, autoRefresh, includeBots } = statsStore.state
     return html`
-      <div class="row gap-sm wrap">
-        ${Object.entries(RANGES).map(([key, r]) => html`
-          <button
-            class="btn btn-sm ${current === key ? 'btn-primary' : 'btn-ghost'}"
-            @click=${() => this.select(key)}
-          >${r.label}</button>
-        `)}
-        <button
-          class="btn btn-sm ${current === 'custom' ? 'btn-primary' : 'btn-ghost'}"
-          @click=${() => statsStore.set({ range: 'custom' })}
-        >Custom</button>
-        <span class="range-divider"></span>
-        <label class="auto-refresh-label">
-          <input type="checkbox" .checked=${ar} @change=${(e) => setAutoRefresh(e.target.checked)} />
-          <span class="text-sm">Auto-refresh 30s</span>
+      <div class="filters">
+        <div class="seg">
+          ${Object.entries(RANGES).map(([key, r]) => html`
+            <button class=${range === key ? 'on' : ''} @click=${() => this.select(key)}>${r.label}</button>
+          `)}
+          <button class=${range === 'custom' ? 'on' : ''}
+            @click=${() => statsStore.set({ range: 'custom' })}>Custom</button>
+        </div>
+        <label class="toggle">
+          <input type="checkbox" .checked=${includeBots}
+            @change=${(e) => this.toggleBots(e.target.checked)} />
+          include bots
+        </label>
+        <label class="toggle">
+          <input type="checkbox" .checked=${autoRefresh}
+            @change=${(e) => setAutoRefresh(e.target.checked)} />
+          auto-refresh
         </label>
       </div>
     `
@@ -120,6 +152,11 @@ class RangeSelector extends CoupElement {
 
   select(key) {
     statsStore.set({ range: key })
+    fetchStats()
+  }
+
+  toggleBots(on) {
+    statsStore.set({ includeBots: on })
     fetchStats()
   }
 }
@@ -132,84 +169,73 @@ class CustomRangePicker extends CoupElement {
   static subscribe = [statsStore]
 
   template() {
-    if (statsStore.state.range !== 'custom') return html``
+    if (statsStore.state.range !== 'custom') return nothing
     const { customStart, customEnd } = statsStore.state
     return html`
-      <div class="row gap-sm wrap custom-range">
-        <label class="text-sm">From:
+      <div class="filters">
+        <label class="field">From
           <input type="date" .value=${customStart}
             @change=${(e) => statsStore.set({ customStart: e.target.value })} />
         </label>
-        <label class="text-sm">To:
+        <label class="field">To
           <input type="date" .value=${customEnd}
             @change=${(e) => statsStore.set({ customEnd: e.target.value })} />
         </label>
-        <button class="btn btn-sm btn-primary" @click=${() => fetchStats()}>Apply</button>
+        <button class="btn primary" @click=${() => fetchStats()}>Apply</button>
       </div>
     `
   }
 }
 CustomRangePicker.define()
 
-// --- Summary stat card ---
+// --- Stat cards ---
 
-class StatCard extends CoupElement {
-  static tag = 'stat-card'
-  static props = { label: String, value: String, hint: String }
+class StatCards extends CoupElement {
+  static tag = 'stat-cards'
+  // mode 'overview' is the whole site; 'page' is the drilled page, where the
+  // hit count is that page's views.
+  static props = { mode: String }
+  static subscribe = [statsStore]
 
   template() {
+    const { stats } = statsStore.state
+    if (!stats) return nothing
+    const prev = stats.Prev || null
+
     return html`
-      <div class="card">
-        <div class="card-body">
-          <p class="muted text-sm">${this.label}</p>
-          <p class="stat-value">${this.value}</p>
-          ${this.hint ? html`<p class="muted text-sm">${this.hint}</p>` : ''}
+      <div class="hero-row">
+        ${this.card(this.mode === 'page' ? 'Views' : 'Page views',
+          fmt(stats.TotalHits), stats.TotalHits, prev && prev.TotalHits)}
+        ${this.card('Unique visitors',
+          fmt(stats.UniqueVisitors), stats.UniqueVisitors, prev && prev.UniqueVisitors)}
+        ${this.card('Avg time on page',
+          fmtDuration(stats.AvgTimeOnPage), stats.AvgTimeOnPage, prev && prev.AvgTimeOnPage)}
+        ${this.card('Bounce rate',
+          stats.UniqueVisitors ? stats.BounceRate.toFixed(1) + '%' : '—',
+          stats.BounceRate, prev && prev.BounceRate, true)}
+      </div>
+    `
+  }
+
+  // lowerIsBetter flips the colour: a falling bounce rate is good news.
+  card(label, value, cur, prev, lowerIsBetter = false) {
+    const d = delta(cur, prev)
+    let cls = ''
+    if (d) cls = (d.up !== lowerIsBetter) ? 'up' : 'down'
+    return html`
+      <div class="stat">
+        <div class="l">${label}</div>
+        <div class="v">${value}</div>
+        <div class="d ${cls}">
+          ${d
+            ? html`${d.up ? '▲' : '▼'} ${d.text} <span class="vs">vs prev</span>`
+            : html`<span class="vs">${prev == null ? 'no comparison' : ''}</span>`}
         </div>
       </div>
     `
   }
 }
-StatCard.define()
-
-function fmtDuration(ms) {
-  if (!ms || ms <= 0) return '—'
-  const s = Math.round(ms / 1000)
-  if (s < 60) return s + 's'
-  const m = Math.floor(s / 60)
-  const rem = s % 60
-  if (m < 60) return m + 'm ' + rem + 's'
-  const h = Math.floor(m / 60)
-  return h + 'h ' + (m % 60) + 'm'
-}
-
-// --- Summary row ---
-
-class SummaryRow extends CoupElement {
-  static tag = 'summary-row'
-  static subscribe = [statsStore]
-
-  template() {
-    const { loading, stats, error } = statsStore.state
-    if (loading) return html`<p class="muted">Loading…</p>`
-    if (error) return html`<div class="alert alert-error">Error: ${error}</div>`
-    if (!stats) return html`<p class="muted">No data.</p>`
-
-    const fmt = (n) => n == null ? '0' : n.toLocaleString()
-    const botPct = stats.TotalHits ? (stats.BotHits / stats.TotalHits * 100) : 0
-    return html`
-      <div class="grid grid-auto gap-md">
-        <stat-card .label=${'Total Hits'} .value=${fmt(stats.TotalHits)}></stat-card>
-        <stat-card .label=${'Unique Visitors'} .value=${fmt(stats.UniqueVisitors)}></stat-card>
-        <stat-card .label=${'Bot Hits'} .value=${fmt(stats.BotHits)}
-          .hint=${botPct.toFixed(1) + '% of total'}></stat-card>
-        <stat-card .label=${'Avg Time on Page'} .value=${fmtDuration(stats.AvgTimeOnPage)}></stat-card>
-        <stat-card .label=${'Bounce Rate'} .value=${stats.BounceRate ? stats.BounceRate.toFixed(1) + '%' : '—'}
-          .hint=${'single-page visits'}></stat-card>
-      </div>
-    `
-  }
-}
-SummaryRow.define()
+StatCards.define()
 
 // --- Time-series chart (pure SVG, no deps) ---
 
@@ -218,67 +244,69 @@ class TimeseriesChart extends CoupElement {
   static subscribe = [statsStore]
 
   template() {
-    const { loading, timeseries } = statsStore.state
-    if (loading) return html`<div class="card"><div class="card-body"><p class="muted">Loading chart…</p></div></div>`
+    const { timeseries, drillPath } = statsStore.state
     if (!timeseries || !timeseries.Points || !timeseries.Points.length) {
-      return html`<div class="card"><div class="card-body"><p class="muted">No data for chart.</p></div></div>`
+      return html`
+        <div class="card">
+          <h2>Hits over time <span class="hint">${drillPath ? 'this page only' : rangeLabel()}</span></h2>
+          <p class="empty">No hits in this range.</p>
+        </div>
+      `
     }
 
     const pts = timeseries.Points
-    const maxHits = Math.max(...pts.map(p => p.Hits), 1)
-    const w = 800
-    const h = 200
-    const pad = { top: 20, right: 20, bottom: 30, left: 40 }
-    const chartW = w - pad.left - pad.right
-    const chartH = h - pad.top - pad.bottom
-    const barW = chartW / pts.length
     const isHourly = timeseries.Bucket === 'hour'
+    const W = 900, H = 170
+    const pad = { l: 42, r: 10, t: 10, b: 24 }
+    const cw = W - pad.l - pad.r
+    const ch = H - pad.t - pad.b
+    const max = Math.max(...pts.map(p => p.Hits), 1) * 1.15
+    const bw = cw / pts.length
 
-    const xLabels = pts.map((p, i) => {
-      if (pts.length > 30 && i % Math.ceil(pts.length / 8) !== 0) return null
-      const d = new Date(p.Bucket * 1000)
-      return {
-        x: pad.left + i * barW + barW / 2,
-        text: isHourly ? d.getHours() + ':00' : (d.getMonth() + 1) + '/' + d.getDate(),
-      }
-    }).filter(Boolean)
+    const xy = pts.map((p, i) => [pad.l + i * bw + bw / 2, pad.t + ch - (p.Hits / max) * ch])
 
-    const yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => {
-      const val = Math.round(maxHits * f)
-      const y = pad.top + chartH - (f * chartH)
-      return { y, val }
+    const grid = [0, 0.25, 0.5, 0.75, 1].map(f => {
+      const y = pad.t + ch - f * ch
+      return { y, val: Math.round(max * f) }
     })
+
+    // Thin out x labels on long ranges so they don't collide.
+    const every = Math.ceil(pts.length / 8)
+    const labelAt = (i) => {
+      const d = new Date(pts[i].Bucket * 1000)
+      return isHourly ? d.getHours() + ':00' : (d.getMonth() + 1) + '/' + d.getDate()
+    }
+
+    // Close the area at the last point, not at the right edge: the last bucket
+    // is centred half a band in, and extending past it draws a fake ramp.
+    const lastX = xy[xy.length - 1][0].toFixed(1)
+    const area = `M${xy[0][0].toFixed(1)},${pad.t + ch} `
+      + xy.map(([x, y]) => `L${x.toFixed(1)},${y.toFixed(1)}`).join(' ')
+      + ` L${lastX},${pad.t + ch} Z`
+    const line = xy.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ')
 
     return html`
       <div class="card">
-        <div class="card-body">
-          <h3 class="card-title">Hits Over Time</h3>
-          <svg class="ts-chart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="xMidYMid meet">
-            <!-- Y-axis grid lines + labels -->
-            ${yTicks.map(t => html`
-              <line x1=${pad.left} y1=${t.y} x2=${w - pad.right} y2=${t.y}
-                stroke="var(--grit-border, #e0e0e0)" stroke-width="1" />
-              <text x=${pad.left - 8} y=${t.y + 4} text-anchor="end"
-                class="ts-axis-label">${t.val}</text>
-            `)}
-            <!-- Bars -->
-            ${pts.map((p, i) => {
-              const bh = (p.Hits / maxHits) * chartH
-              const x = pad.left + i * barW + 1
-              const y = pad.top + chartH - bh
-              return html`
-                <rect x=${x} y=${y} width=${Math.max(barW - 2, 1)} height=${bh}
-                  class="ts-bar" rx="1">
-                  <title>${p.Hits} hits — ${new Date(p.Bucket * 1000).toLocaleString()}</title>
-                </rect>
-              `
-            })}
-            <!-- X-axis labels -->
-            ${xLabels.map(l => html`
-              <text x=${l.x} y=${h - 8} text-anchor="middle" class="ts-axis-label">${l.text}</text>
-            `)}
-          </svg>
-        </div>
+        <h2>Hits over time
+          <span class="hint">${drillPath ? 'this page · ' : ''}${rangeLabel()} · ${isHourly ? 'hourly' : 'daily'}</span>
+        </h2>
+        <svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img"
+          aria-label="Hits over time">
+          ${grid.map(g => svg`
+            <line class="grid" x1=${pad.l} y1=${g.y} x2=${W - pad.r} y2=${g.y} />
+            <text class="axis" x=${pad.l - 7} y=${g.y + 3} text-anchor="end">${g.val}</text>
+          `)}
+          <path class="area" d=${area} />
+          <path class="line" d=${line} />
+          ${pts.map((p, i) => svg`
+            <circle cx=${xy[i][0].toFixed(1)} cy=${xy[i][1].toFixed(1)} r="3" class="dot">
+              <title>${fmt(p.Hits)} hits — ${new Date(p.Bucket * 1000).toLocaleString()}</title>
+            </circle>
+          `)}
+          ${pts.map((p, i) => i % every === 0
+            ? svg`<text class="axis" x=${xy[i][0].toFixed(1)} y=${H - 7} text-anchor="middle">${labelAt(i)}</text>`
+            : nothing)}
+        </svg>
       </div>
     `
   }
@@ -292,23 +320,34 @@ class TopPaths extends CoupElement {
   static subscribe = [statsStore]
 
   template() {
-    const { loading, stats, drillPath } = statsStore.state
-    if (drillPath) return html`` // hidden in drill-down mode
-    if (loading || !stats) return html``
+    const { stats } = statsStore.state
+    if (!stats) return nothing
     const paths = stats.ByPath || []
-    if (!paths.length) return html`<p class="muted">No pages recorded.</p>`
+    if (!paths.length) {
+      return html`<p class="empty">No pages recorded yet. Rows are rolled up every 10 minutes.</p>`
+    }
+
+    // Share is against the pages listed, not the headline total: the headline
+    // comes from live raw hits while this table comes from the summary, and
+    // raw hits expire after RetentionDays, so the two can legitimately differ.
+    const max = Math.max(...paths.map(p => p.Num), 1)
+    const total = paths.reduce((a, p) => a + p.Num, 0)
 
     return html`
-      <table class="table-striped">
+      <table>
         <thead>
-          <tr><th>Path</th><th>Title</th><th class="num">Hits</th></tr>
+          <tr><th>Page</th><th>Title</th><th class="num">Views</th><th class="num">Share</th></tr>
         </thead>
         <tbody>
           ${repeat(paths, (p) => p.Path + p.Title, (p) => html`
-            <tr class="top-path-row" @click=${() => drillDown(p.Path)}>
-              <td class="mono">${p.Path}</td>
-              <td>${p.Title || '—'}</td>
-              <td class="num">${p.Num.toLocaleString()}</td>
+            <tr class="clickable" @click=${() => drillDown(p.Path, p.Title)}>
+              <td>
+                <div class="mono">${p.Path}</div>
+                <div class="share-bar" style="width: ${(p.Num / max * 100).toFixed(0)}%"></div>
+              </td>
+              <td class="title-cell">${p.Title || '—'}</td>
+              <td class="num">${fmt(p.Num)}</td>
+              <td class="num share">${total ? (p.Num / total * 100).toFixed(1) + '%' : '—'}</td>
             </tr>
           `)}
         </tbody>
@@ -318,131 +357,153 @@ class TopPaths extends CoupElement {
 }
 TopPaths.define()
 
-// --- Path detail (drill-down) view ---
+// --- Breakdown list (referers, browsers, OS, screen sizes) ---
 
-// Shows per-page stats: time-series chart, summary cards, and breakdowns
-// for a single path. The SummaryRow, TimeseriesChart, BreakdownPanel, and
-// DevicePanel components all read from the same statsStore, so they
-// automatically render path-filtered data when drillPath is set.
-class PathDetail extends CoupElement {
-  static tag = 'path-detail'
-  static subscribe = [statsStore]
-
-  template() {
-    const { drillPath, stats } = statsStore.state
-    if (!drillPath) return html``
-
-    // Find the title for this path from stats.ByPath — but ByPath is skipped
-    // in drill-down mode, so derive from NamedCounts or just show the path.
-    let title = ''
-    if (stats && stats.NamedCounts) {
-      // Title isn't in NamedCounts; just show the path.
-    }
-    title = title || drillPath
-
-    return html`
-      <div class="col gap-lg">
-        <div class="row between wrap">
-          <div>
-            <h2>${title}</h2>
-            <p class="muted text-sm">Per-page breakdown</p>
-          </div>
-          <button class="btn btn-sm btn-ghost" @click=${() => drillBack()}>
-            ← Back to overview
-          </button>
-        </div>
-
-        <summary-row></summary-row>
-        <timeseries-chart></timeseries-chart>
-
-        <section class="grid grid-2 gap-lg">
-          <breakdown-panel .type=${"browser"} .title=${"Browsers"}></breakdown-panel>
-          <breakdown-panel .type=${"os"} .title=${"Operating Systems"}></breakdown-panel>
-        </section>
-        <section class="grid grid-2 gap-lg">
-          <breakdown-panel .type=${"referer"} .title=${"Referers"}></breakdown-panel>
-          <device-panel></device-panel>
-        </section>
-        <section>
-          <breakdown-panel .type=${"WxH"} .title=${"Screen Sizes"}></breakdown-panel>
-        </section>
-      </div>
-    `
-  }
-}
-PathDetail.define()
-
-// --- Breakdown panel (for referer/browser/os/viewport) ---
-
-class BreakdownPanel extends CoupElement {
-  static tag = 'breakdown-panel'
+class BreakdownList extends CoupElement {
+  static tag = 'breakdown-list'
   static props = { type: String, title: String }
   static subscribe = [statsStore]
 
   template() {
     const stats = statsStore.state.stats
-    if (!stats || !stats.NamedCounts) return html``
-    const items = stats.NamedCounts[this.type] || []
-    if (!items.length) return html``
-    const max = Math.max(...items.map((i) => i.Num), 1)
-
+    const items = (stats && stats.NamedCounts && stats.NamedCounts[this.type]) || []
+    if (!items.length) {
+      return html`<div class="card"><h2>${this.title}</h2><p class="empty">Nothing recorded in this range.</p></div>`
+    }
+    const max = Math.max(...items.map(i => i.Num), 1)
     return html`
       <div class="card">
-        <div class="card-body">
-          <h3 class="card-title">${this.title}</h3>
-          <div class="col gap-xs">
-            ${repeat(items, (i) => i.Name, (i) => html`
-              <div class="breakdown-row">
-                <span class="breakdown-name">${i.Name || '(none)'}</span>
-                <div class="bar-wrap">
-                  <div class="bar" style="width: ${(i.Num / max * 100).toFixed(1)}%"></div>
-                </div>
-                <span class="breakdown-num">${i.Num.toLocaleString()}</span>
-              </div>
-            `)}
-          </div>
+        <h2>${this.title}</h2>
+        <div class="list">
+          ${repeat(items, (i) => i.Name, (i) => html`
+            <div class="it">
+              <span class="nm" title=${i.Name}>${i.Name || '(none)'}</span>
+              <span class="n">${fmt(i.Num)}</span>
+              <div class="track"><div class="fill" style="width: ${(i.Num / max * 100).toFixed(1)}%"></div></div>
+            </div>
+          `)}
         </div>
       </div>
     `
   }
 }
-BreakdownPanel.define()
+BreakdownList.define()
 
-// --- Device breakdown panel (from stats.DeviceBreakdown) ---
+// --- Device breakdown (from stats.DeviceBreakdown) ---
 
-class DevicePanel extends CoupElement {
-  static tag = 'device-panel'
+class DeviceList extends CoupElement {
+  static tag = 'device-list'
   static subscribe = [statsStore]
 
   template() {
-    const { loading, stats } = statsStore.state
-    if (loading || !stats || !stats.DeviceBreakdown) return html``
-    const db = stats.DeviceBreakdown
-    const entries = Object.entries(db).sort((a, b) => b[1] - a[1])
-    if (!entries.length) return html``
+    const stats = statsStore.state.stats
+    const db = (stats && stats.DeviceBreakdown) || {}
+    const entries = Object.entries(db).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1])
+    if (!entries.length) {
+      return html`<div class="card"><h2>Devices</h2><p class="empty">Nothing recorded in this range.</p></div>`
+    }
     const max = Math.max(...entries.map(e => e[1]), 1)
-
     return html`
       <div class="card">
-        <div class="card-body">
-          <h3 class="card-title">Devices</h3>
-          <div class="col gap-xs">
-            ${repeat(entries, (e) => e[0], (e) => html`
-              <div class="breakdown-row">
-                <span class="breakdown-name">${e[0]}</span>
-                <div class="bar-wrap">
-                  <div class="bar" style="width: ${(e[1] / max * 100).toFixed(1)}%"></div>
-                </div>
-                <span class="breakdown-num">${e[1].toLocaleString()}</span>
-              </div>
-            `)}
-          </div>
+        <h2>Devices</h2>
+        <div class="list">
+          ${repeat(entries, (e) => e[0], (e) => html`
+            <div class="it">
+              <span class="nm">${e[0]}</span>
+              <span class="n">${fmt(e[1])}</span>
+              <div class="track"><div class="fill" style="width: ${(e[1] / max * 100).toFixed(1)}%"></div></div>
+            </div>
+          `)}
         </div>
       </div>
     `
   }
 }
-DevicePanel.define()
+DeviceList.define()
+
+// --- Overview ---
+
+class OverviewView extends CoupElement {
+  static tag = 'overview-view'
+  static subscribe = [statsStore]
+
+  template() {
+    const { loading, error, stats } = statsStore.state
+    if (loading && !stats) return html`<p class="empty">Loading…</p>`
+    if (error) return html`<div class="error">Could not load stats: ${error}</div>`
+    if (!stats) return html`<p class="empty">No data.</p>`
+
+    return html`
+      <div class="site-line">${rangeLabel()}</div>
+
+      <stat-cards .mode=${'overview'}></stat-cards>
+
+      <timeseries-chart></timeseries-chart>
+
+      <div class="card">
+        <h2>Top pages <span class="hint">click a page to see its own numbers</span></h2>
+        <top-paths></top-paths>
+      </div>
+
+      <div class="split">
+        <breakdown-list .type=${'referer'} .title=${'Referers'}></breakdown-list>
+        <device-list></device-list>
+      </div>
+
+      <p class="note">
+        Totals are live from raw hits; top pages and breakdowns are rolled up every 10 minutes.
+        ${stats.BotHits ? html`<span class="bots-note">${fmt(stats.BotHits)} bot hits in this range.</span>` : nothing}
+      </p>
+    `
+  }
+}
+OverviewView.define()
+
+// --- Per-page view ---
+
+class PageView extends CoupElement {
+  static tag = 'page-view'
+  static subscribe = [statsStore]
+
+  template() {
+    const { loading, error, drillPath, drillTitle } = statsStore.state
+
+    return html`
+      <div class="crumbs">
+        <a @click=${() => drillBack()}>Overview</a>
+        <span class="sep">/</span>
+        <span>${drillPath}</span>
+      </div>
+
+      <div class="detail-head">
+        <div>
+          <h1 class="mono">${drillPath}</h1>
+          <div class="t">${drillTitle || ''} · ${rangeLabel()}</div>
+        </div>
+        <div class="spacer"></div>
+        <button class="btn" @click=${() => drillBack()}>← Back to overview</button>
+      </div>
+
+      ${error
+        ? html`<div class="error">Could not load stats: ${error}</div>`
+        : html`
+          <stat-cards .mode=${'page'}></stat-cards>
+          <timeseries-chart></timeseries-chart>
+          <div class="split">
+            <breakdown-list .type=${'browser'} .title=${'Browsers'}></breakdown-list>
+            <breakdown-list .type=${'os'} .title=${'Operating systems'}></breakdown-list>
+          </div>
+        `}
+
+      <p class="note">
+        ${loading ? 'Loading… ' : ''}
+        This page's numbers come from raw hits, so they are empty for ranges older than the
+        site's retention window.
+      </p>
+    `
+  }
+}
+PageView.define()
 
 // --- Main dashboard ---
 
@@ -459,44 +520,19 @@ class GoalDashboard extends CoupElement {
   }
 
   template() {
+    const { drillPath } = statsStore.state
     return html`
-      <div class="container pad-lg col gap-lg">
-        <header class="row between wrap">
-          <h1>📊 goal</h1>
-          <range-selector></range-selector>
-        </header>
+      <div class="wrap">
+        ${drillPath
+          ? nothing
+          : html`<header><h1>Overview</h1></header>`}
 
+        <range-selector></range-selector>
         <custom-range-picker></custom-range-picker>
 
-        <path-detail></path-detail>
-
-        ${statsStore.state.drillPath === '' ? html`
-          <summary-row></summary-row>
-          <timeseries-chart></timeseries-chart>
-
-          <section>
-            <h2>Top Pages</h2>
-            <top-paths></top-paths>
-          </section>
-
-          <section class="grid grid-2 gap-lg">
-            <breakdown-panel .type=${"browser"} .title=${"Browsers"}></breakdown-panel>
-            <breakdown-panel .type=${"os"} .title=${"Operating Systems"}></breakdown-panel>
-          </section>
-
-          <section class="grid grid-2 gap-lg">
-            <breakdown-panel .type=${"referer"} .title=${"Referers"}></breakdown-panel>
-            <device-panel></device-panel>
-          </section>
-
-          <section>
-            <breakdown-panel .type=${"WxH"} .title=${"Screen Sizes"}></breakdown-panel>
-          </section>
-        ` : html``}
-
-        <footer class="muted text-sm">
-          goal analytics — self-hosted
-        </footer>
+        ${drillPath
+          ? html`<page-view></page-view>`
+          : html`<overview-view></overview-view>`}
       </div>
     `
   }

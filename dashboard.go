@@ -13,9 +13,6 @@ import (
 //go:embed web/coup.bundle.js
 var coupBundle []byte
 
-//go:embed web/grit.min.css
-var gritCSS []byte
-
 //go:embed web/dashboard.html
 var dashboardHTML []byte
 
@@ -35,7 +32,7 @@ var dashboardCSS []byte
 // the same mount. Use "/" for a root mount.
 //
 // assetsDir is an optional dev-mode override. When non-empty, the dashboard
-// web assets (dashboard.html/js/css, coup.bundle.js, grit.min.css) are read
+// web assets (dashboard.html/js/css, coup.bundle.js) are read
 // from that directory on each request instead of the go:embed'd copies, so
 // edits are visible without a rebuild. In production leave it empty to serve
 // the embedded assets.
@@ -43,7 +40,7 @@ var dashboardCSS []byte
 // Routes (basePath is "/dashboard" in the examples):
 //
 //	GET /dashboard           → dashboard.html (asset links rewritten to basePath)
-//	GET /dashboard/{file}    → one of app.js, app.css, coup.js, grit.css; 404 for anything else
+//	GET /dashboard/{file}    → one of app.js, app.css, coup.js; 404 for anything else
 func DashboardMux(basePath string, assetsDir ...string) *http.ServeMux {
 	base := normalizeBasePath(basePath)
 	assets := ""
@@ -64,6 +61,14 @@ func DashboardMux(basePath string, assetsDir ...string) *http.ServeMux {
 		return embedded // missing override: fall back to the embed
 	}
 
+	// A root mount cannot use "GET /" for the page (that pattern matches every
+	// path) nor "/" + "/{file}" for the assets, so the two patterns and the
+	// asset URL prefix are derived once here.
+	pagePattern, assetPattern, assetPrefix := "GET "+base, "GET "+base+"/{file}", base+"/"
+	if base == "/" {
+		pagePattern, assetPattern, assetPrefix = "GET /{$}", "GET /{file}", "/"
+	}
+
 	// The embedded HTML links to assets with absolute /dashboard/ paths;
 	// rewrite them to the actual mount point so the page works wherever it
 	// is served. When basePath == "/dashboard" the replace is a no-op.
@@ -71,12 +76,12 @@ func DashboardMux(basePath string, assetsDir ...string) *http.ServeMux {
 		if base == "/dashboard" {
 			return html
 		}
-		return []byte(strings.ReplaceAll(string(html), "/dashboard/", base+"/"))
+		return []byte(strings.ReplaceAll(string(html), "/dashboard/", assetPrefix))
 	}
 
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("GET "+base, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(pagePattern, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(rewrite(load("dashboard.html", dashboardHTML)))
@@ -89,12 +94,11 @@ func DashboardMux(basePath string, assetsDir ...string) *http.ServeMux {
 		embedded    []byte
 		contentType string
 	}{
-		"app.js":   {"dashboard.js", dashboardJS, "application/javascript"},
-		"app.css":  {"dashboard.css", dashboardCSS, "text/css"},
-		"coup.js":  {"coup.bundle.js", coupBundle, "application/javascript"},
-		"grit.css": {"grit.min.css", gritCSS, "text/css"},
+		"app.js":  {"dashboard.js", dashboardJS, "application/javascript"},
+		"app.css": {"dashboard.css", dashboardCSS, "text/css"},
+		"coup.js": {"coup.bundle.js", coupBundle, "application/javascript"},
 	}
-	mux.HandleFunc("GET "+base+"/{file}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(assetPattern, func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("file")
 		asset, ok := static[name]
 		if !ok {
@@ -129,11 +133,14 @@ func DashboardMux(basePath string, assetsDir ...string) *http.ServeMux {
 // normalizeBasePath makes basePath a well-formed mount prefix: guaranteed
 // leading "/", no trailing "/". Returns "/" for "" or "/".
 func normalizeBasePath(basePath string) string {
-	base := basePath
+	base := strings.TrimRight(basePath, "/")
+	if base == "" {
+		return "/"
+	}
 	if !strings.HasPrefix(base, "/") {
 		base = "/" + base
 	}
-	return strings.TrimRight(base, "/")
+	return base
 }
 
 // ComposeMux combines the collector mux (beacon + stats API + goal.js) and
@@ -153,9 +160,11 @@ func ComposeMux(collector, dashboard *http.ServeMux, token, basePath string) *ht
 	top.Handle("GET /api/timeseries", requireToken(token, collector))
 	top.Handle("GET /goal.js", collector)
 	// Dashboard routes. "/" redirects to the dashboard for standalone hosts.
+	// "GET /{$}" is the exact-match form: a bare "GET /" is a subtree pattern
+	// and would catch the dashboard itself, redirecting it to itself forever.
 	base := normalizeBasePath(basePath)
 	if base != "/" {
-		top.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		top.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, base, http.StatusFound)
 		})
 	}

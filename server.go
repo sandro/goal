@@ -84,6 +84,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.PersistInterval == 0 {
 		cfg.PersistInterval = 2 * time.Second
 	}
+	if cfg.DashboardPath == "" {
+		cfg.DashboardPath = "/dashboard"
+	}
 
 	store, err := NewSQLiteStore(cfg.DBPath, 5)
 	if err != nil {
