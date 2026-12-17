@@ -11,11 +11,13 @@ type Hit struct {
 	Query            string
 	Title            string
 	VisitorID        string `db:"visitor_id"`
+	SessionID        string `db:"session_id"`
 	IP               string
 	Referer          string
 	UserAgent        string `db:"user_agent"`
 	Browser          string
 	OS               string
+	Country          string
 	ResponseTime     int64 `db:"response_time"` // ms
 	TimeOnPage       int64 `db:"time_on_page"`  // ms
 	Width            int

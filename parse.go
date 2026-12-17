@@ -4,6 +4,8 @@ import (
 	"net"
 	"net/http"
 	"strings"
+
+	"zgo.at/isbot"
 )
 
 var trueClientIP = http.CanonicalHeaderKey("True-Client-IP")
@@ -45,6 +47,24 @@ func parseIP(r *http.Request, trustProxy bool) string {
 // parseIP applies the instance's TrustProxy setting.
 func (i *Instance) parseIP(r *http.Request) string {
 	return parseIP(r, i.trustProxy)
+}
+
+// botResult reports why a request looks like a bot, or isbot.NoBotKnown.
+//
+// It takes the resolved client IP rather than using isbot.Bot: isbot.Bot
+// reads r.RemoteAddr, which behind a reverse proxy is the proxy's address.
+// That makes the cloud-IP-range check useless (and, if the proxy itself sits
+// in a cloud range, marks every visitor a bot). It also hands the raw
+// RemoteAddr to net.ParseIP, which rejects "ip:port", so the range check never
+// fired at all.
+func botResult(r *http.Request, clientIP string) isbot.Result {
+	if isbot.Prefetch(r.Header) {
+		return isbot.BotPrefetch
+	}
+	if res := isbot.UserAgent(r.UserAgent()); res != isbot.NoBotKnown && res != isbot.NoBotNoMatch {
+		return res
+	}
+	return isbot.IPRange(clientIP)
 }
 
 func parseBrowser(r *http.Request) string {

@@ -39,6 +39,9 @@ type ServerConfig struct {
 	// "/dashboard"). The collector, beacon and goal.js stay at their fixed
 	// /api/* and /goal.js paths.
 	DashboardPath string
+	// GeoIPDB is the path to a MaxMind-format (MMDB) country database. Empty
+	// disables country lookup.
+	GeoIPDB string
 	// AssetsDir, when set, serves the dashboard web assets from this
 	// directory at runtime instead of the go:embed'd copies — dev only, so
 	// dashboard edits don't need a rebuild. Leave empty in production.
@@ -118,6 +121,7 @@ func (s *Server) Start() error {
 		HashIPs:             s.cfg.HashIPs,
 		RetentionDays:       s.cfg.RetentionDays,
 		StripSensitiveQuery: true,
+		GeoIPDB:             s.cfg.GeoIPDB,
 	}); err != nil {
 		return err
 	}

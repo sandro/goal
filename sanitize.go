@@ -16,6 +16,7 @@ const (
 	maxTitleLen = 512
 	maxRefLen   = 2048
 	maxQueryLen = 2048
+	maxIDLen    = 64
 )
 
 func truncate(s string, n int) string {
@@ -98,10 +99,17 @@ func cleanReferer(raw string, strip bool) string {
 	return raw
 }
 
+// clientIP returns the request's IP honoring the instance's TrustProxy
+// setting. Used for geo lookup and bot-range checks, which need the real
+// address even when the stored value is hashed.
+func (i *Instance) clientIP(r *http.Request) string {
+	return parseIP(r, i.trustProxy)
+}
+
 // ipFor returns the request IP, optionally hashed. Shared by the middleware
 // and beacon paths so both apply the same policy.
-func ipFor(r *http.Request, hashIPs bool) string {
-	ip := parseIP(r, false)
+func ipFor(r *http.Request, hashIPs, trustProxy bool) string {
+	ip := parseIP(r, trustProxy)
 	if hashIPs && ip != "" {
 		return hashIP(ip, time.Now())
 	}
@@ -118,8 +126,10 @@ func (i *Instance) cleanReferer(raw string) string {
 	return cleanReferer(raw, i.Config.StripSensitiveQuery)
 }
 
-// ipFor applies the instance's HashIPs setting.
-func (i *Instance) ipFor(r *http.Request) string { return ipFor(r, i.Config.HashIPs) }
+// ipFor applies the instance's TrustProxy and HashIPs settings.
+func (i *Instance) ipFor(r *http.Request) string {
+	return ipFor(r, i.Config.HashIPs, i.trustProxy)
+}
 
 // summarizeMinCount scales the named-count threshold with the day's traffic:
 // a fixed floor of 10 hides every breakdown on small hobbyist sites (8

@@ -54,6 +54,20 @@ func NewFiberMiddleware(config ...FiberConfig) fiber.Handler {
 		extra := goal.RecordExtra{
 			HitID: goal.GenHitID(),
 		}
+		// Sliding session cookie, mirroring GoalMiddleware.
+		sessionID := c.Cookies(goal.SessionCookieName)
+		if sessionID == "" {
+			sessionID = goal.NewSessionID()
+		}
+		extra.SessionID = sessionID
+		c.Cookie(&fiber.Cookie{
+			Name:     goal.SessionCookieName,
+			Value:    sessionID,
+			Path:     "/",
+			MaxAge:   goal.SessionCookieMaxAge,
+			Secure:   cfg.Secure,
+			SameSite: fiber.CookieSameSiteLaxMode,
+		})
 		if cfg.VisitorID != nil {
 			extra.VisitorID = cfg.VisitorID(c)
 		} else {

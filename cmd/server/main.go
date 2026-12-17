@@ -34,6 +34,7 @@ func main() {
 	trustProxy := flag.Bool("trust-proxy", false, "trust X-Forwarded-For / X-Real-IP / True-Client-IP (only behind your own reverse proxy)")
 	hashIPs := flag.Bool("hash-ip", false, "store daily-salted SHA-256 of visitor IPs instead of raw IPs")
 	retentionDays := flag.Int("retention-days", 0, "keep raw hits for N days, 0 = forever (summary tables always kept)")
+	geoIP := flag.String("geoip", "", "path to a MaxMind-format (MMDB) country database; empty disables country lookup")
 	flag.Parse()
 
 	cfg := goal.DefaultServerConfig()
@@ -44,6 +45,7 @@ func main() {
 	cfg.TrustProxy = *trustProxy
 	cfg.HashIPs = *hashIPs
 	cfg.RetentionDays = *retentionDays
+	cfg.GeoIPDB = *geoIP
 
 	srv, err := goal.NewServer(cfg)
 	if err != nil {

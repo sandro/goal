@@ -23,12 +23,13 @@ require (
 	github.com/mattn/go-colorable v0.1.13 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/mattn/go-runewidth v0.0.15 // indirect
+	github.com/oschwald/maxminddb-golang/v2 v2.6.0 // indirect
 	github.com/rivo/uniseg v0.2.0 // indirect
 	github.com/sandro/go-sqlite-lite v0.0.0-20260706013947-6bc5aef5c099 // indirect
 	github.com/sandro/imigrate v0.0.0-20260623151050-58ce45fae4b0 // indirect
 	github.com/valyala/bytebufferpool v1.0.0 // indirect
 	github.com/valyala/tcplisten v1.0.0 // indirect
-	golang.org/x/sys v0.44.0 // indirect
+	golang.org/x/sys v0.47.0 // indirect
 	zgo.at/isbot v1.0.0 // indirect
 )
 

@@ -24,14 +24,47 @@ const VisitorCookieName = "_goal_vid"
 // VisitorCookieMaxAge is the lifetime of the visitor cookie (1 year).
 const VisitorCookieMaxAge = 60 * 60 * 24 * 365 // 1 year
 
+// SessionCookieName is the sliding session cookie. A visitor keeps the same
+// session id for as long as they keep browsing within SessionCookieMaxAge of
+// their last hit; a gap longer than that starts a new session.
+const SessionCookieName = "_goal_sid"
+
+// SessionCookieMaxAge is the inactivity gap that ends a session (30 minutes).
+const SessionCookieMaxAge = 30 * 60
+
+// sessionWindowMs is SessionCookieMaxAge in milliseconds, for SQL.
+const sessionWindowMs = SessionCookieMaxAge * 1000
+
 // NewVisitorID generates a random opaque ID for a visitor. It does not encode
 // any PII — it's a random hex string stored in a cookie and the DB.
-func NewVisitorID() string {
+func NewVisitorID() string { return randomID() }
+
+// NewSessionID generates a random opaque id for a session.
+func NewSessionID() string { return randomID() }
+
+func randomID() string {
 	var buf [16]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		panic("crypto/rand failed: " + err.Error())
 	}
 	return hex.EncodeToString(buf[:])
+}
+
+// SetSessionCookie sets or refreshes the sliding session cookie. Called on
+// every recorded request: the Max-Age restarts each time, so the cookie lives
+// exactly as long as the visitor keeps browsing.
+func SetSessionCookie(w http.ResponseWriter, sessionID string, secure bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name:   SessionCookieName,
+		Value:  sessionID,
+		Path:   "/",
+		MaxAge: SessionCookieMaxAge,
+		// Readable by goal.js: a cross-origin beacon cannot rely on the cookie
+		// travelling with it, so the snippet echoes the id in the payload.
+		HttpOnly: false,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
 }
 
 // SetVisitorCookie sets the persistent visitor cookie on the response. The
@@ -62,6 +95,12 @@ type BeaconPayload struct {
 	DevicePixelRatio int    `json:"device_pixel_ratio"`
 	Path             string `json:"path"`
 	Query            string `json:"query"`
+	SessionID        string `json:"session_id"`
+	// IsBot is the headless-browser signal computed by goal.js (window
+	// automation globals, navigator.webdriver). The server ORs it into the
+	// result of its own UA/IP-range check: a request that carries a normal UA
+	// but runs in headless Chrome is still a bot.
+	IsBot bool `json:"is_bot"`
 }
 
 // CollectorConfig configures the beacon collector handler.
@@ -258,6 +297,21 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 			visitorID = NewVisitorID()
 		}
 
+		// Session ID: the sliding cookie the middleware set wins (it is the
+		// server's own id and is refreshed on every page request). A static
+		// host without the middleware has no cookie, so the id goal.js minted
+		// is accepted instead, and stored in a cookie so later beacons reuse it.
+		sessionID := ""
+		if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" {
+			sessionID = truncate(c.Value, maxIDLen)
+		} else if payload.SessionID != "" {
+			sessionID = truncate(payload.SessionID, maxIDLen)
+		}
+		newSession := sessionID == ""
+		if newSession {
+			sessionID = NewSessionID()
+		}
+
 		// Build the hit. The server-side fields (IP, UA, browser, OS,
 		// referer) come from the request; the browser-side fields
 		// (title, time_on_page, viewport) come from the payload. All
@@ -269,16 +323,18 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 			Query:            inst.cleanQuery(payload.Query),
 			Title:            truncate(payload.Title, maxTitleLen),
 			VisitorID:        visitorID,
+			SessionID:        sessionID,
 			IP:               inst.ipFor(r),
 			Referer:          inst.cleanReferer(r.Header.Get("Referer")),
 			UserAgent:        truncate(r.UserAgent(), 512),
 			Browser:          parseBrowser(r),
 			OS:               parseOS(r),
+			Country:          inst.countryFor(r),
 			TimeOnPage:       clampInt64(payload.TimeOnPage, 0, 86400000), // max 24h
 			Width:            clampInt(payload.Width, 0, 100000),
 			Height:           clampInt(payload.Height, 0, 100000),
 			DevicePixelRatio: clampInt(payload.DevicePixelRatio, 0, 8),
-			IsBot:            isbot.Is(isbot.Bot(r)),
+			IsBot:            isbot.Is(botResult(r, inst.clientIP(r))) || payload.IsBot,
 			CreatedAt:        time.Now().UnixMilli(),
 		}
 		if hit.ID == "" {
@@ -302,10 +358,12 @@ func NewCollectorMux(cfg CollectorConfig) *http.ServeMux {
 			}
 		}
 
-		// Set the visitor cookie if this is a new visitor.
+		// Set the visitor cookie if this is a new visitor; always refresh the
+		// session cookie so it slides forward with activity.
 		if isNewVisitor {
 			SetVisitorCookie(w, visitorID, cfg.Secure)
 		}
+		SetSessionCookie(w, sessionID, cfg.Secure)
 
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -431,6 +489,8 @@ func parseBeaconForm(form url.Values) BeaconPayload {
 		DevicePixelRatio: parseInt(form.Get("device_pixel_ratio")),
 		Path:             form.Get("path"),
 		Query:            form.Get("query"),
+		SessionID:        form.Get("session_id"),
+		IsBot:            form.Get("is_bot") == "1",
 	}
 }
 

@@ -41,6 +41,11 @@ type Configuration struct {
 	// StripSensitiveQuery removes credential-like params (token, code, key,
 	// password, ...) from stored query strings and referers. Default true.
 	StripSensitiveQuery bool
+	// GeoIPDB is the path to a MaxMind-format (MMDB) country database, e.g.
+	// DB-IP Country Lite or GeoLite2-Country. Empty disables geo lookup.
+	// The country is resolved from the client IP at record time, so it
+	// survives HashIPs.
+	GeoIPDB string
 }
 
 var DefaultConfig = Configuration{
@@ -67,6 +72,7 @@ type Instance struct {
 	ctxCancel      context.CancelFunc
 	wg             sync.WaitGroup
 	trustProxy     bool
+	geo            *geoDB
 
 	// flushWake is a 1-slot signal the flusher polls in addition to the
 	// persist ticker: sendHit pokes it when the queue crosses the batch
@@ -124,6 +130,13 @@ func (i *Instance) Start(config ...Configuration) error {
 	i.updateHitQueue = make(chan Hit, i.Config.HitBufferSize)
 	i.flushWake = make(chan struct{}, 1)
 	i.trustProxy = i.Config.TrustProxy
+	if i.Config.GeoIPDB != "" {
+		geo, err := openGeoDB(i.Config.GeoIPDB)
+		if err != nil {
+			return err
+		}
+		i.geo = geo
+	}
 	var err error
 	i.pool, err = slite.NewDBPool(i.Config.DBPath, 5)
 	if err != nil {
@@ -163,6 +176,10 @@ func (i *Instance) Stop() {
 	if i.pool != nil {
 		i.pool.Close()
 		i.pool = nil
+	}
+	if i.geo != nil {
+		_ = i.geo.Close()
+		i.geo = nil
 	}
 	i.hitQueue = nil
 	i.updateHitQueue = nil
@@ -258,20 +275,31 @@ func (i *Instance) insertHits(c *slite.Conn) error {
 	}
 
 	bulk := slite.NewBulkInserter(
-		`INSERT INTO hits (id, path, query, visitor_id, ip, referer, user_agent, browser, os, response_time, is_bot, created_at)`,
+		`INSERT INTO hits (id, path, query, visitor_id, session_id, ip, referer, user_agent, browser, os, country, title, response_time, time_on_page, width, height, device_pixel_ratio, is_bot, created_at)`,
 		`ON CONFLICT(id) DO UPDATE set
 			path=excluded.path,
 			query=excluded.query,
-			visitor_id=excluded.visitor_id,
-			ip=excluded.ip,
-			referer=excluded.referer,
-			user_agent=excluded.user_agent,
-			browser=excluded.browser,
-			os=excluded.os,
+			visitor_id=coalesce(nullif(excluded.visitor_id, ''), visitor_id),
+			session_id=coalesce(nullif(excluded.session_id, ''), session_id),
+			ip=coalesce(nullif(excluded.ip, ''), ip),
+			referer=coalesce(nullif(excluded.referer, ''), referer),
+			user_agent=coalesce(nullif(excluded.user_agent, ''), user_agent),
+			browser=coalesce(nullif(excluded.browser, ''), browser),
+			os=coalesce(nullif(excluded.os, ''), os),
+			country=coalesce(nullif(excluded.country, ''), country),
+			title=coalesce(nullif(excluded.title, ''), title),
 			response_time=excluded.response_time,
-			is_bot=excluded.is_bot
+			time_on_page=max(time_on_page, excluded.time_on_page),
+			width=coalesce(nullif(excluded.width, 0), width),
+			height=coalesce(nullif(excluded.height, 0), height),
+			device_pixel_ratio=coalesce(nullif(excluded.device_pixel_ratio, 0), device_pixel_ratio),
+			is_bot=max(is_bot, excluded.is_bot)
 			`,
 		c)
+	// The hit's CreatedAt is stamped here, at flush time, not at record time:
+	// the flush is the moment the row becomes visible, so a rollup sees the
+	// same timestamp the dashboard does.
+	nowMs := time.Now().UnixMilli()
 	for j := 0; j < size; j++ {
 		hit := <-i.hitQueue
 		bulk.Add(
@@ -279,14 +307,21 @@ func (i *Instance) insertHits(c *slite.Conn) error {
 			hit.Path,
 			hit.Query,
 			hit.VisitorID,
+			hit.SessionID,
 			hit.IP,
 			hit.Referer,
 			hit.UserAgent,
 			hit.Browser,
 			hit.OS,
+			hit.Country,
+			hit.Title,
 			hit.ResponseTime,
+			hit.TimeOnPage,
+			hit.Width,
+			hit.Height,
+			hit.DevicePixelRatio,
 			hit.IsBot,
-			time.Now().UnixMilli(),
+			nowMs,
 		)
 	}
 	return bulk.Done()
@@ -307,15 +342,18 @@ func (i *Instance) updateHits(c *slite.Conn) error {
 		compressedHits[hit.ID] = hit
 	}
 	bulk := slite.NewBulkInserter(
-		`INSERT INTO hits (id, path, query, title, time_on_page, width, height, device_pixel_ratio)`,
+		`INSERT INTO hits (id, path, query, title, time_on_page, width, height, device_pixel_ratio, session_id, country, is_bot)`,
 		`ON CONFLICT(id) DO UPDATE set
-			path=coalesce(excluded.path, path),
-			query=coalesce(excluded.query, query),
-			title=coalesce(excluded.title, title),
-			time_on_page=coalesce(excluded.time_on_page, time_on_page),
-			width=coalesce(excluded.width, width),
-			height=coalesce(excluded.height, height),
-			device_pixel_ratio=coalesce(excluded.device_pixel_ratio, device_pixel_ratio)
+			path=coalesce(nullif(excluded.path, ''), path),
+			query=coalesce(nullif(excluded.query, ''), query),
+			title=coalesce(nullif(excluded.title, ''), title),
+			time_on_page=max(time_on_page, excluded.time_on_page),
+			width=coalesce(nullif(excluded.width, 0), width),
+			height=coalesce(nullif(excluded.height, 0), height),
+			device_pixel_ratio=coalesce(nullif(excluded.device_pixel_ratio, 0), device_pixel_ratio),
+			session_id=coalesce(nullif(excluded.session_id, ''), session_id),
+			country=coalesce(nullif(excluded.country, ''), country),
+			is_bot=max(is_bot, excluded.is_bot)
 			`,
 		c)
 	for _, hit := range compressedHits {
@@ -328,6 +366,9 @@ func (i *Instance) updateHits(c *slite.Conn) error {
 			hit.Width,
 			hit.Height,
 			hit.DevicePixelRatio,
+			hit.SessionID,
+			hit.Country,
+			hit.IsBot,
 		)
 	}
 	return bulk.Done()
@@ -336,6 +377,7 @@ func (i *Instance) updateHits(c *slite.Conn) error {
 type RecordExtra struct {
 	HitID            string
 	VisitorID        string
+	SessionID        string
 	Title            string
 	ResponseTime     int64 // ms
 	TimeOnPage       int64 // ms
@@ -344,6 +386,9 @@ type RecordExtra struct {
 	DevicePixelRatio int
 	Path             string
 	Query            string
+	// IsBot, when set, marks the hit as a bot. Only ever ORs: a later
+	// client-side signal can promote a hit to bot, never demote one.
+	IsBot bool
 }
 
 // Record records a server-side hit (middleware path). The hit is queued and
@@ -363,6 +408,7 @@ func (i *Instance) Record(req *http.Request, extra RecordExtra) (error, string) 
 	if extra.HitID == "" {
 		extra.HitID = GenHitID()
 	}
+	clientIP := i.clientIP(r)
 	hit := Hit{
 		ID:               extra.HitID,
 		Path:             truncate(strings.Clone(r.URL.EscapedPath()), maxPathLen),
@@ -372,14 +418,16 @@ func (i *Instance) Record(req *http.Request, extra RecordExtra) (error, string) 
 		UserAgent:        strings.Clone(r.UserAgent()),
 		Browser:          parseBrowser(r),
 		OS:               parseOS(r),
+		Country:          i.countryFor(r),
 		Title:            extra.Title,
 		VisitorID:        extra.VisitorID,
+		SessionID:        truncate(extra.SessionID, maxIDLen),
 		ResponseTime:     extra.ResponseTime,
 		TimeOnPage:       extra.TimeOnPage,
 		Width:            extra.Width,
 		Height:           extra.Height,
 		DevicePixelRatio: extra.DevicePixelRatio,
-		IsBot:            isbot.Is(isbot.Bot(r)),
+		IsBot:            isbot.Is(botResult(r, clientIP)),
 		CreatedAt:        time.Now().UnixMilli(),
 	}
 	i.sendHit(i.hitQueue, hit)
@@ -404,6 +452,8 @@ func (i *Instance) Update(extra RecordExtra) error {
 		DevicePixelRatio: extra.DevicePixelRatio,
 		Path:             truncate(extra.Path, maxPathLen),
 		Query:            i.cleanQuery(extra.Query),
+		SessionID:        truncate(extra.SessionID, maxIDLen),
+		IsBot:            extra.IsBot,
 	}
 	i.sendHit(i.updateHitQueue, hit)
 	return nil

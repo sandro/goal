@@ -121,8 +121,15 @@ func TestQueryStats(t *testing.T) {
 		}
 	}
 
-	start := now.Add(-time.Hour)
-	end := now.Add(time.Hour)
+	// Device and the other breakdowns come from the daily rollups, which the
+	// dashboard's summarizer keeps current.
+	today := now.Truncate(24 * time.Hour)
+	if err := store.Summarize(today); err != nil {
+		t.Fatalf("Summarize: %v", err)
+	}
+
+	start := today
+	end := today.Add(24 * time.Hour)
 	stats, err := store.QueryStats(start, end, QueryOptions{})
 	if err != nil {
 		t.Fatalf("QueryStats: %v", err)
@@ -133,6 +140,10 @@ func TestQueryStats(t *testing.T) {
 	}
 	if stats.UniqueVisitors != 5 {
 		t.Errorf("UniqueVisitors = %d, want 5", stats.UniqueVisitors)
+	}
+	// 5 visitors, 2 hits each, same instant: one session each, no bounces.
+	if stats.Sessions != 5 {
+		t.Errorf("Sessions = %d, want 5", stats.Sessions)
 	}
 	if stats.BotHits != 2 {
 		t.Errorf("BotHits = %d, want 2", stats.BotHits)
@@ -192,6 +203,14 @@ func TestQueryTimeseries(t *testing.T) {
 			VisitorID: "v1",
 			CreatedAt: ts,
 		})
+	}
+
+	// Daily buckets read the rollup, so summarize today first.
+	if err := store.Summarize(now.Truncate(24 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Summarize(now.AddDate(0, 0, -1).Truncate(24 * time.Hour)); err != nil {
+		t.Fatal(err)
 	}
 
 	// Daily bucket for a 7-day range.
@@ -574,5 +593,63 @@ func TestQueryStatsPrevWindow(t *testing.T) {
 	}
 	if purged.Prev != nil {
 		t.Errorf("Prev = %+v, want nil when the previous window was purged", purged.Prev)
+	}
+}
+
+func TestQueryStatsByPathRollupFields(t *testing.T) {
+	store := testStore(t)
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	base := today.Add(time.Hour).UnixMilli()
+
+	// /pricing: one visitor, two hits 60s apart, 4s then 6s on page → one
+	// session, no bounce, mean 5s.
+	// /about: two visitors with a single hit each → two bouncing sessions.
+	for i, h := range []Hit{
+		{ID: "p1", Path: "/pricing", VisitorID: "v1", TimeOnPage: 4000, CreatedAt: base},
+		{ID: "p2", Path: "/pricing", VisitorID: "v1", TimeOnPage: 6000, CreatedAt: base + 60_000},
+		{ID: "a1", Path: "/about", VisitorID: "v2", TimeOnPage: 2000, CreatedAt: base},
+		{ID: "a2", Path: "/about", VisitorID: "v3", TimeOnPage: 2000, CreatedAt: base},
+	} {
+		h.Browser = "Chrome"
+		if err := store.InsertHit(h); err != nil {
+			t.Fatalf("InsertHit %d: %v", i, err)
+		}
+	}
+	if err := store.Summarize(today); err != nil {
+		t.Fatalf("Summarize: %v", err)
+	}
+
+	stats, err := store.QueryStats(today, today.Add(24*time.Hour), QueryOptions{})
+	if err != nil {
+		t.Fatalf("QueryStats: %v", err)
+	}
+	byPath := map[string]PathCount{}
+	for _, p := range stats.ByPath {
+		byPath[p.Path] = p
+	}
+
+	pricing, ok := byPath["/pricing"]
+	if !ok {
+		t.Fatalf("ByPath missing /pricing: %+v", stats.ByPath)
+	}
+	// The snake_case rollup columns must reach the struct — untagged fields
+	// scan as zero and the dashboard shows 0s / 0s instead of the real values.
+	if pricing.AvgTimeOnPage != 5000 {
+		t.Errorf("/pricing AvgTimeOnPage = %d, want 5000", pricing.AvgTimeOnPage)
+	}
+	if pricing.BounceRate != 0 {
+		t.Errorf("/pricing BounceRate = %.1f, want 0", pricing.BounceRate)
+	}
+
+	about, ok := byPath["/about"]
+	if !ok {
+		t.Fatalf("ByPath missing /about: %+v", stats.ByPath)
+	}
+	if about.AvgTimeOnPage != 2000 {
+		t.Errorf("/about AvgTimeOnPage = %d, want 2000", about.AvgTimeOnPage)
+	}
+	if about.BounceRate != 100 {
+		t.Errorf("/about BounceRate = %.1f, want 100", about.BounceRate)
 	}
 }

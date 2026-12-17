@@ -128,6 +128,23 @@ func GoalMiddleware(config ...GoalMiddlewareConfig) func(http.Handler) http.Hand
 			}
 			hitID := GenHitID()
 			extra := RecordExtra{HitID: hitID}
+
+			// Session: a sliding 30-minute cookie. The same id is reused for
+			// every page view within the window; the Max-Age restarts on each
+			// response, so the cookie expires only after 30 idle minutes.
+			// goal.js echoes the id in its beacon, which is what makes the
+			// session id available to the collector when the beacon arrives
+			// from a different origin (where the cookie would not be sent).
+			sessionID := ""
+			if c, err := r.Cookie(SessionCookieName); err == nil {
+				sessionID = c.Value
+			}
+			if sessionID == "" {
+				sessionID = NewSessionID()
+			}
+			extra.SessionID = sessionID
+			SetSessionCookie(w, sessionID, cfg.Secure)
+
 			if cfg.VisitorID != nil {
 				extra.VisitorID = cfg.VisitorID(r)
 			} else {
