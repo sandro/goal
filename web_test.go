@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -568,5 +569,38 @@ func TestComposeMuxRedirectsToDashboardOnce(t *testing.T) {
 	top.ServeHTTP(rec, httptest.NewRequest("GET", "/dashboard", nil))
 	if rec.Code != 200 {
 		t.Errorf("GET /dashboard = %d, want 200 (must not redirect to itself)", rec.Code)
+	}
+}
+
+// dashboard.js imports from the vendored coup bundle, and the dashboard is
+// routed by coup's Router. Vendoring an older bundle than the one the JS was
+// written against fails at module load in the browser — a blank page with no
+// Go-side symptom — so check every imported name is actually exported.
+func TestDashboardJSImportsAreExportedByCoupBundle(t *testing.T) {
+	m := regexp.MustCompile(`import\s*\{([^}]*)\}\s*from\s*'\./coup\.js'`).FindSubmatch(dashboardJS)
+	if m == nil {
+		t.Fatal("dashboard.js: no import from './coup.js' found")
+	}
+
+	// The bundle is minified ESM: `export{X as Name, ...}` with local aliases.
+	em := regexp.MustCompile(`export\{([^}]*)\}`).FindSubmatch(coupBundle)
+	if em == nil {
+		t.Fatal("coup.bundle.js: no export{...} list found")
+	}
+	exported := map[string]bool{}
+	for _, part := range strings.Split(string(em[1]), ",") {
+		fields := strings.Fields(part) // "Name" or "local as Name"
+		exported[fields[len(fields)-1]] = true
+	}
+
+	for _, name := range strings.Split(string(m[1]), ",") {
+		name = strings.TrimSpace(name)
+		if name != "" && !exported[name] {
+			t.Errorf("dashboard.js imports %q, which coup.bundle.js does not export — vendor a newer coup bundle", name)
+		}
+	}
+
+	if !exported["Router"] {
+		t.Error("coup.bundle.js does not export Router; the dashboard's hash routing needs it")
 	}
 }
