@@ -1,4 +1,4 @@
-import { CoupElement, html, svg, repeat, nothing, Store } from './coup.js'
+import { CoupElement, html, svg, repeat, nothing, Store, Router } from './coup.js'
 
 // --- Store: shared state for stats data + date range ---
 
@@ -78,14 +78,48 @@ async function fetchStats() {
   }
 }
 
-function drillDown(path, title) {
-  statsStore.set({ drillPath: path, drillTitle: title || '' })
-  fetchStats()
+// --- Routing ---
+//
+// The hash is the source of truth for which view is showing: '/' is the
+// overview, '/page/:path' is a drilled page. Routing through the hash (rather
+// than a store flag) is what makes the browser's back button and reloads
+// work — the router listens for hashchange, so back pops the route the same
+// way a click pushes it.
+//
+// The path is percent-encoded whole, not split on '/': a stored path can end
+// in a slash or repeat one ('/about/'), and the router's normalization would
+// silently rewrite it into a different path that matches no hits.
+const router = new Router(['/', '/page/:path'])
+
+// The hash for a drilled page. Kept as a full '#...' so it can go straight
+// into an href; router.go wants it without the '#'.
+function pageHref(path, title) {
+  const q = title ? '?title=' + encodeURIComponent(title) : ''
+  return '#/page/' + encodeURIComponent(path) + q
 }
 
-function drillBack() {
-  statsStore.set({ drillPath: '', drillTitle: '' })
+// Mirror the current route into the store, where the views read it. The title
+// rides along in the hash query so a reload or a shared link keeps it.
+function syncRoute() {
+  const { pattern, params, query } = router
+  if (pattern === '/page/:path') {
+    statsStore.set({ drillPath: params.path, drillTitle: query.title || '' })
+  } else {
+    statsStore.set({ drillPath: '', drillTitle: '' })
+  }
+}
+
+router.subscribe(() => {
+  syncRoute()
   fetchStats()
+})
+
+// The router resolved the initial hash before anyone subscribed, so seed the
+// store from it: a reload or a pasted link must land on the page it names.
+syncRoute()
+
+function drillDown(path, title) {
+  router.go(pageHref(path, title).slice(1)) // go() adds the '#'
 }
 
 function setAutoRefresh(on) {
@@ -358,9 +392,9 @@ class TopPaths extends CoupElement {
         </thead>
         <tbody>
           ${repeat(paths, (p) => p.Path + p.Title, (p) => html`
-            <tr class="clickable" @click=${() => drillDown(p.Path, p.Title)}>
+            <tr class="clickable" @click=${(e) => { if (!e.target.closest('a')) drillDown(p.Path, p.Title) }}>
               <td>
-                <div class="mono">${p.Path}</div>
+                <a class="mono" href=${pageHref(p.Path, p.Title)}>${p.Path}</a>
                 <div class="share-bar" style="width: ${(p.Num / max * 100).toFixed(0)}%"></div>
               </td>
               <td class="title-cell">${p.Title || '—'}</td>
@@ -616,7 +650,7 @@ class PageView extends CoupElement {
 
     return html`
       <div class="crumbs">
-        <a @click=${() => drillBack()}>Overview</a>
+        <a href="#/">Overview</a>
         <span class="sep">/</span>
         <span>${drillPath}</span>
       </div>
@@ -627,7 +661,7 @@ class PageView extends CoupElement {
           <div class="t">${drillTitle || ''} · ${rangeLabel()}</div>
         </div>
         <div class="spacer"></div>
-        <button class="btn" @click=${() => drillBack()}>← Back to overview</button>
+        <a class="btn" href="#/">← Back to overview</a>
       </div>
 
       ${error
